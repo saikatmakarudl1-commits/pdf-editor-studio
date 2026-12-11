@@ -1,0 +1,884 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#121215" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-title" content="PDF Editor" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="application-name" content="PDF Editor Studio" />
+  <title>PDF Editor — All-in-One Studio</title>
+
+  <link rel="manifest" href="/manifest.json" />
+  <link rel="icon" type="image/png" sizes="192x192" href="/icons/icon-192.png" />
+  <link rel="icon" type="image/png" sizes="512x512" href="/icons/icon-512.png" />
+  <link rel="apple-touch-icon" sizes="180x180" href="/icons/apple-touch-icon.png" />
+
+  <!-- Capture beforeinstallprompt early before deferred scripts finish executing -->
+  <script>
+    window.__deferredPwaPrompt = null;
+    window.addEventListener('beforeinstallprompt', function (e) {
+      e.preventDefault();
+      window.__deferredPwaPrompt = e;
+      window.dispatchEvent(new CustomEvent('pwa-prompt-ready'));
+    });
+  </script>
+
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Caveat:wght@600&family=Inter:ital,wght@0,400;0,500;0,600;0,700;0,800;1,400;1,700&family=JetBrains+Mono:wght@400;500;700&family=Plus+Jakarta+Sans:wght@600;700;800&family=Playfair+Display:ital,wght@0,600;1,600&family=Roboto:ital,wght@0,400;0,500;0,700;1,400;1,700&display=swap" rel="stylesheet" />
+
+  <link rel="stylesheet" href="./css/styles.css" />
+
+  <!-- Client-Side Engines (Pre-cached offline by Service Worker) -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js" defer></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf-lib/1.17.1/pdf-lib.min.js" defer></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js" defer></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js" defer></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/mammoth/1.6.0/mammoth.browser.min.js" defer></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/marked/11.1.1/marked.min.js" defer></script>
+  <script src="https://cdn.jsdelivr.net/npm/pptxgenjs@3.12.0/dist/pptxgen.bundle.js" defer></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js" defer></script>
+  <script src="https://cdn.jsdelivr.net/npm/lucide@0.344.0/dist/umd/lucide.min.js" defer></script>
+</head>
+<body>
+  <!-- ==================== TOP STUDIO HEADER ==================== -->
+  <header class="studio-header" id="studioHeader">
+    <div class="header-left">
+      <button class="brand-btn" id="brandHomeBtn" title="PDF Editor Home">
+        <span class="brand-badge">P.</span>
+        <span class="brand-divider"></span>
+        <span class="brand-title">PDF Editor <span class="brand-ext">.studio</span></span>
+      </button>
+
+      <nav class="desktop-nav" aria-label="Main navigation">
+        <button class="nav-pill active" data-view="files">
+          <i data-lucide="folder"></i><span>Files</span>
+        </button>
+        <button class="nav-pill" data-view="recents">
+          <i data-lucide="clock"></i><span>Recents</span>
+        </button>
+        <button class="nav-pill" data-view="tools">
+          <i data-lucide="layout-grid"></i><span>Tools</span>
+        </button>
+        <button class="nav-pill" data-view="editor" id="navEditorPill">
+          <i data-lucide="file-edit"></i><span>Editor</span>
+        </button>
+        <button class="nav-pill" data-view="settings">
+          <i data-lucide="settings"></i><span>Settings</span>
+        </button>
+      </nav>
+    </div>
+
+    <!-- Active File Rename Bar -->
+    <div class="header-doc-bar hidden" id="headerDocBar">
+      <i data-lucide="file-text" class="doc-icon"></i>
+      <input type="text" id="docNameInput" class="doc-name-input" value="Untitled.pdf" aria-label="Rename document" title="Click to rename document" />
+      <button class="icon-btn-dark icon-btn-xs" id="btnRenameFocus" title="Rename PDF">
+        <i data-lucide="pencil"></i>
+      </button>
+    </div>
+
+    <!-- Right Action Controls -->
+    <div class="header-right">
+      <div class="editor-quick-actions hidden" id="editorQuickActions">
+        <button class="icon-btn-dark" id="btnUndo" title="Undo (Ctrl+Z)" disabled>
+          <i data-lucide="undo-2"></i>
+        </button>
+        <button class="icon-btn-dark" id="btnRedo" title="Redo (Ctrl+Y)" disabled>
+          <i data-lucide="redo-2"></i>
+        </button>
+        <button class="btn-header-secondary" id="btnSaveLocal" title="Save to offline library (Ctrl+S)">
+          <i data-lucide="save"></i><span class="hide-sm">Save</span>
+        </button>
+        <button class="btn-header-accent" id="btnDownloadPdf" title="Download Edited PDF">
+          <i data-lucide="download"></i><span class="hide-sm">Download</span>
+        </button>
+      </div>
+
+      <button class="icon-btn-dark hide-when-doc-mobile" id="btnOfflineInstall" title="Install Dedicated Offline App">
+        <i data-lucide="download-cloud"></i>
+      </button>
+
+      <button class="icon-btn-dark" id="btnThemeToggle" title="Switch Light / Dark Mode" aria-label="Toggle Light and Dark Mode">
+        <i data-lucide="moon" id="themeIcon"></i>
+      </button>
+    </div>
+  </header>
+
+  <!-- ==================== MOBILE TOP NAVIGATION BAR ==================== -->
+  <nav class="mobile-top-nav" aria-label="Mobile navigation">
+    <button class="mobile-tab active" data-view="files">
+      <i data-lucide="folder"></i><span>Files</span>
+    </button>
+    <button class="mobile-tab" data-view="recents">
+      <i data-lucide="clock"></i><span>Recents</span>
+    </button>
+    <button class="mobile-tab" data-view="tools">
+      <i data-lucide="layout-grid"></i><span>Tools</span>
+    </button>
+    <button class="mobile-tab" data-view="editor">
+      <i data-lucide="file-edit"></i><span>Editor</span>
+    </button>
+    <button class="mobile-tab" data-view="settings">
+      <i data-lucide="settings"></i><span>Settings</span>
+    </button>
+  </nav>
+
+  <!-- ==================== MAIN APP CONTAINER ==================== -->
+  <main class="app-main">
+
+    <!-- ==================== VIEW 1: FILES & WORKSPACE HOME ==================== -->
+    <section id="view-files" class="app-view active">
+      <div class="page-container">
+        <div class="hero-header">
+          <div>
+            <h1 class="page-title">PDF Editor</h1>
+            <p class="page-subtitle">Edit native PDF text &amp; objects cleanly, write on blank pages like Word, convert any document, sign, merge, split — 100% locally in your browser.</p>
+          </div>
+        </div>
+
+        <!-- Primary Dropzone Card -->
+        <div class="studio-card upload-card" id="mainDropzone">
+          <input type="file" id="mainPdfUpload" accept=".pdf,application/pdf" hidden />
+          <div class="upload-card-inner">
+            <div class="upload-icon-wrap">
+              <i data-lucide="file-up"></i>
+            </div>
+            <h2>Open a PDF to Edit</h2>
+            <p>Drop any PDF file here or browse from your device. Every text block, font, color, image, and layout element is scanned locally.</p>
+            <div class="upload-actions">
+              <button class="btn-primary" id="btnBrowsePdf">
+                <i data-lucide="upload"></i> Upload PDF to Edit
+              </button>
+              <button class="btn-outline" id="btnCreateBlankPdf">
+                <i data-lucide="file-plus"></i> Blank PDF
+              </button>
+              <button class="btn-outline" id="btnQuickConvertNav">
+                <i data-lucide="refresh-cw"></i> Convert Files
+              </button>
+            </div>
+            <span class="upload-hint">Client-side validation • Original quality preserved • Works offline</span>
+          </div>
+        </div>
+
+        <!-- Active Document Resume Banner -->
+        <div class="studio-card active-doc-card hidden" id="activeDocBanner">
+          <div class="active-doc-meta">
+            <span class="live-indicator"><span class="status-dot"></span> ACTIVE DOCUMENT</span>
+            <h3 id="activeBannerTitle">Document.pdf</h3>
+            <div class="pill-row">
+              <span class="tag-crimson" id="activeBannerPages">0 Pages</span>
+              <span class="tag-neutral" id="activeBannerSize">0 KB</span>
+            </div>
+          </div>
+          <div class="active-doc-cta">
+            <button class="btn-primary" id="btnResumeEditor">
+              Continue Editing <i data-lucide="arrow-right"></i>
+            </button>
+          </div>
+        </div>
+
+        <!-- Saved Offline Library -->
+        <div class="section-block">
+          <div class="section-head">
+            <h2>Saved Library</h2>
+            <div class="search-box-inline">
+              <i data-lucide="search"></i>
+              <input type="text" id="librarySearchInput" placeholder="Search saved PDFs..." />
+            </div>
+          </div>
+          <div id="savedFilesGrid" class="files-grid"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== VIEW 2: RECENTS ==================== -->
+    <section id="view-recents" class="app-view">
+      <div class="page-container">
+        <div class="hero-header">
+          <div>
+            <h1 class="page-title">Recents</h1>
+            <p class="page-subtitle">Quickly reopen recently edited or converted documents stored locally on your device.</p>
+          </div>
+          <button class="btn-outline btn-sm" id="btnClearRecents">
+            <i data-lucide="trash-2"></i> Clear History
+          </button>
+        </div>
+        <div id="recentsList" class="files-grid"></div>
+      </div>
+    </section>
+
+    <!-- ==================== VIEW 3: TOOLS HUB ==================== -->
+    <section id="view-tools" class="app-view">
+      <div class="page-container">
+        <div class="hero-header">
+          <div>
+            <h1 class="page-title">Tools</h1>
+            <p class="page-subtitle">Batch-convert single or multiple files (auto-bundled into ZIP) and run full PDF utilities offline.</p>
+          </div>
+          <div class="search-box-inline">
+            <i data-lucide="search"></i>
+            <input type="text" id="toolsSearchInput" placeholder="Filter tools (Word, Split, Sign...)" />
+          </div>
+        </div>
+
+        <div class="filter-tabs" id="toolsFilterTabs">
+          <button class="filter-tab active" data-cat="all">All Tools (23)</button>
+          <button class="filter-tab" data-cat="from-pdf">Convert from PDF</button>
+          <button class="filter-tab" data-cat="to-pdf">Convert to PDF</button>
+          <button class="filter-tab" data-cat="others">PDF Utilities</button>
+        </div>
+
+        <!-- Category 1: Convert from PDF -->
+        <div class="tool-category" data-category="from-pdf">
+          <h2 class="category-label">Convert from PDF</h2>
+          <div class="tools-grid">
+            <button class="tool-card" data-batch-tool="pdf-to-word">
+              <div class="tool-icon-pair"><span class="badge-pdf">PDF</span><span class="badge-fmt fmt-word">W</span></div>
+              <span class="tool-name">PDF to Word</span>
+              <span class="tool-ext">.docx</span>
+            </button>
+            <button class="tool-card" data-batch-tool="pdf-to-excel">
+              <div class="tool-icon-pair"><span class="badge-pdf">PDF</span><span class="badge-fmt fmt-excel">X</span></div>
+              <span class="tool-name">PDF to Excel</span>
+              <span class="tool-ext">.xlsx</span>
+            </button>
+            <button class="tool-card" data-batch-tool="pdf-to-ppt">
+              <div class="tool-icon-pair"><span class="badge-pdf">PDF</span><span class="badge-fmt fmt-ppt">P</span></div>
+              <span class="tool-name">PDF to PowerPoint</span>
+              <span class="tool-ext">.pptx</span>
+            </button>
+            <button class="tool-card" data-batch-tool="pdf-to-txt">
+              <div class="tool-icon-pair"><span class="badge-pdf">PDF</span><span class="badge-fmt fmt-txt">T</span></div>
+              <span class="tool-name">PDF to TXT</span>
+              <span class="tool-ext">.txt</span>
+            </button>
+            <button class="tool-card" data-batch-tool="pdf-to-rtf">
+              <div class="tool-icon-pair"><span class="badge-pdf">PDF</span><span class="badge-fmt fmt-rtf">R</span></div>
+              <span class="tool-name">PDF to RTF</span>
+              <span class="tool-ext">.rtf</span>
+            </button>
+            <button class="tool-card" data-batch-tool="pdf-to-jpg">
+              <div class="tool-icon-pair"><span class="badge-pdf">PDF</span><span class="badge-fmt fmt-img"><i data-lucide="image"></i></span></div>
+              <span class="tool-name">PDF to JPG</span>
+              <span class="tool-ext">.jpg / .zip</span>
+            </button>
+            <button class="tool-card" data-batch-tool="pdf-to-png">
+              <div class="tool-icon-pair"><span class="badge-pdf">PDF</span><span class="badge-fmt fmt-img"><i data-lucide="image"></i></span></div>
+              <span class="tool-name">PDF to PNG</span>
+              <span class="tool-ext">.png / .zip</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- Category 2: Convert to PDF -->
+        <div class="tool-category" data-category="to-pdf">
+          <h2 class="category-label">Convert to PDF</h2>
+          <div class="tools-grid">
+            <button class="tool-card" data-batch-tool="word-to-pdf">
+              <div class="tool-icon-pair"><span class="badge-fmt fmt-word">W</span><span class="badge-pdf">PDF</span></div>
+              <span class="tool-name">Word to PDF</span>
+              <span class="tool-ext">.docx</span>
+            </button>
+            <button class="tool-card" data-batch-tool="excel-to-pdf">
+              <div class="tool-icon-pair"><span class="badge-fmt fmt-excel">X</span><span class="badge-pdf">PDF</span></div>
+              <span class="tool-name">Excel to PDF</span>
+              <span class="tool-ext">.xlsx / .csv</span>
+            </button>
+            <button class="tool-card" data-batch-tool="ppt-to-pdf">
+              <div class="tool-icon-pair"><span class="badge-fmt fmt-ppt">P</span><span class="badge-pdf">PDF</span></div>
+              <span class="tool-name">PowerPoint to PDF</span>
+              <span class="tool-ext">.pptx</span>
+            </button>
+            <button class="tool-card" data-batch-tool="txt-to-pdf">
+              <div class="tool-icon-pair"><span class="badge-fmt fmt-txt">T</span><span class="badge-pdf">PDF</span></div>
+              <span class="tool-name">TXT to PDF</span>
+              <span class="tool-ext">.txt</span>
+            </button>
+            <button class="tool-card" data-batch-tool="rtf-to-pdf">
+              <div class="tool-icon-pair"><span class="badge-fmt fmt-rtf">R</span><span class="badge-pdf">PDF</span></div>
+              <span class="tool-name">RTF to PDF</span>
+              <span class="tool-ext">.rtf</span>
+            </button>
+            <button class="tool-card" data-batch-tool="md-to-pdf">
+              <div class="tool-icon-pair"><span class="badge-fmt fmt-md">MD</span><span class="badge-pdf">PDF</span></div>
+              <span class="tool-name">Markdown to PDF</span>
+              <span class="tool-ext">.md</span>
+            </button>
+            <button class="tool-card" data-batch-tool="images-to-pdf">
+              <div class="tool-icon-pair"><span class="badge-fmt fmt-img"><i data-lucide="images"></i></span><span class="badge-pdf">PDF</span></div>
+              <span class="tool-name">Images to PDF</span>
+              <span class="tool-ext">.jpg / .png / .webp</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- Category 3: Others & Utilities -->
+        <div class="tool-category" data-category="others">
+          <h2 class="category-label">Others &amp; PDF Utilities</h2>
+          <div class="tools-grid">
+            <button class="tool-card" data-batch-tool="merge-pdf">
+              <div class="tool-icon-single util-red"><i data-lucide="files"></i></div>
+              <span class="tool-name">Merge</span>
+              <span class="tool-ext">Combine PDFs</span>
+            </button>
+            <button class="tool-card" data-batch-tool="split-pdf">
+              <div class="tool-icon-single util-red"><i data-lucide="scissors"></i></div>
+              <span class="tool-name">Split</span>
+              <span class="tool-ext">Ranges or Pages</span>
+            </button>
+            <button class="tool-card" data-batch-tool="compress-pdf">
+              <div class="tool-icon-single util-red"><i data-lucide="minimize-2"></i></div>
+              <span class="tool-name">Reduce File Size</span>
+              <span class="tool-ext">Compress PDF</span>
+            </button>
+            <button class="tool-card" data-batch-tool="compress-zip">
+              <div class="tool-icon-single util-crimson"><i data-lucide="file-archive"></i></div>
+              <span class="tool-name">Compress to ZIP</span>
+              <span class="tool-ext">Bundle Files</span>
+            </button>
+            <button class="tool-card" data-batch-tool="extract-pages">
+              <div class="tool-icon-single util-red"><i data-lucide="file-output"></i></div>
+              <span class="tool-name">Extract Pages</span>
+              <span class="tool-ext">Pick Specific Pages</span>
+            </button>
+            <button class="tool-card" data-batch-tool="crop-pages">
+              <div class="tool-icon-single util-red"><i data-lucide="crop"></i></div>
+              <span class="tool-name">Crop Pages</span>
+              <span class="tool-ext">Trim Margins</span>
+            </button>
+            <button class="tool-card" data-batch-tool="esign-pdf">
+              <div class="tool-icon-single util-dark"><i data-lucide="pen-tool"></i></div>
+              <span class="tool-name">E-Sign PDF</span>
+              <span class="tool-ext">Draw, Type, Upload</span>
+            </button>
+            <button class="tool-card" data-batch-tool="add-watermark">
+              <div class="tool-icon-single util-dark"><i data-lucide="stamp"></i></div>
+              <span class="tool-name">Add Watermark</span>
+              <span class="tool-ext">Text or Image</span>
+            </button>
+            <button class="tool-card" data-batch-tool="remove-watermark">
+              <div class="tool-icon-single util-dark"><i data-lucide="eraser"></i></div>
+              <span class="tool-name">Remove Watermark</span>
+              <span class="tool-ext">Clean Layers</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== VIEW 4: FULL PDF EDITOR STUDIO ==================== -->
+    <section id="view-editor" class="app-view editor-view">
+      <div id="editorEmptyState" class="editor-empty-state">
+        <div class="studio-card empty-box">
+          <div class="upload-icon-wrap"><i data-lucide="file-edit"></i></div>
+          <h2>No PDF Loaded</h2>
+          <p>Upload a PDF document to edit text &amp; objects, or start a Blank PDF to type directly like Word.</p>
+          <div class="upload-actions">
+            <button class="btn-primary" id="btnEditorUploadPrompt">
+              <i data-lucide="upload"></i> Upload PDF
+            </button>
+            <button class="btn-outline" id="btnEditorBlankPrompt">
+              <i data-lucide="file-plus"></i> Start Blank PDF
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <div id="editorWorkspace" class="editor-workspace hidden">
+        <!-- Top Editing Tools Ribbon -->
+        <div class="editor-ribbon" role="toolbar" aria-label="PDF Editing Tools">
+          <button class="ribbon-btn active" data-tool="edit-text" title="Edit PDF Text or Type Directly on Blank Page">
+            <i data-lucide="type"></i><span>Edit Text</span>
+          </button>
+          <button class="ribbon-btn" data-tool="add-text" title="Add Floating Text Box">
+            <i data-lucide="text-cursor-input"></i><span>Add Text</span>
+          </button>
+          <button class="ribbon-btn" data-tool="redact" title="Permanent Black Redaction">
+            <i data-lucide="square-slash"></i><span>Redact</span>
+          </button>
+          <button class="ribbon-btn" data-tool="highlight" title="Highlight Text or Area">
+            <i data-lucide="highlighter"></i><span>Highlight</span>
+          </button>
+          <button class="ribbon-btn" data-tool="underline" title="Underline Text">
+            <i data-lucide="underline"></i><span>Underline</span>
+          </button>
+          <button class="ribbon-btn" data-tool="strikeout" title="Strikeout Text">
+            <i data-lucide="strikethrough"></i><span>Strikeout</span>
+          </button>
+          <button class="ribbon-btn" data-tool="stamp" title="Insert Stamp">
+            <i data-lucide="stamp"></i><span>Stamp</span>
+          </button>
+          <button class="ribbon-btn" data-tool="add-image" title="Insert Image">
+            <i data-lucide="image-plus"></i><span>Add Images</span>
+          </button>
+          <button class="ribbon-btn" data-tool="shapes" title="Draw Shapes & Arrows">
+            <i data-lucide="shapes"></i><span>Shapes</span>
+          </button>
+          <button class="ribbon-btn" data-tool="drawing" title="Freehand Drawing">
+            <i data-lucide="pencil-line"></i><span>Drawing</span>
+          </button>
+          <button class="ribbon-btn" data-tool="eraser" title="True Eraser">
+            <i data-lucide="eraser"></i><span>True Eraser</span>
+          </button>
+          <button class="ribbon-btn" data-tool="spellcheck" title="Run Spell Check">
+            <i data-lucide="spell-check"></i><span>Spell Check</span>
+          </button>
+        </div>
+
+        <!-- Dynamic Tool Properties Sub-bar -->
+        <div class="editor-props-bar" id="editorPropsBar">
+          <div class="props-group" id="propsTextControls">
+            <select id="propFontFamily" class="prop-select" title="Font Family">
+              <option value="Helvetica">Helvetica / Sans</option>
+              <option value="Times">Times / Serif</option>
+              <option value="Courier">Courier / Mono</option>
+            </select>
+            <input type="number" id="propFontSize" class="prop-num" value="14" min="6" max="144" title="Font Size (pt)" />
+            <button class="prop-btn" id="propBold" title="Bold"><i data-lucide="bold"></i></button>
+            <button class="prop-btn" id="propItalic" title="Italic"><i data-lucide="italic"></i></button>
+            <button class="prop-btn" id="propAlignLeft" title="Align Left"><i data-lucide="align-left"></i></button>
+            <button class="prop-btn" id="propAlignCenter" title="Align Center"><i data-lucide="align-center"></i></button>
+            <button class="prop-btn" id="propAlignRight" title="Align Right"><i data-lucide="align-right"></i></button>
+            <label class="prop-color-wrap" title="Color">
+              <input type="color" id="propColor" value="#111111" />
+            </label>
+          </div>
+
+          <div class="props-group hidden" id="propsShapeControls">
+            <select id="propShapeType" class="prop-select" title="Shape">
+              <option value="rect">Rectangle</option>
+              <option value="ellipse">Circle / Ellipse</option>
+              <option value="line">Line</option>
+              <option value="arrow">Arrow</option>
+            </select>
+            <label class="prop-label">Stroke <input type="color" id="propStrokeColor" value="#DC2626" /></label>
+            <label class="prop-label">Fill <input type="color" id="propFillColor" value="#ffffff" /></label>
+            <label class="prop-check"><input type="checkbox" id="propFillTransparent" checked /> No Fill</label>
+            <input type="range" id="propStrokeWidth" min="1" max="16" value="3" title="Line Width" class="prop-range" />
+          </div>
+
+          <div class="props-group hidden" id="propsStampControls">
+            <select id="propStampPreset" class="prop-select">
+              <option value="APPROVED">APPROVED</option>
+              <option value="CONFIDENTIAL">CONFIDENTIAL</option>
+              <option value="DRAFT">DRAFT</option>
+              <option value="PAID">PAID</option>
+              <option value="FINAL">FINAL</option>
+              <option value="VOID">VOID</option>
+              <option value="CUSTOM">Custom Text...</option>
+            </select>
+            <input type="text" id="propStampCustom" class="prop-input hidden" placeholder="Custom stamp text..." />
+            <input type="color" id="propStampColor" value="#DC2626" title="Stamp Color" />
+          </div>
+
+          <div class="props-group hidden" id="propsFieldControls">
+            <select id="propFieldType" class="prop-select">
+              <option value="text">Fillable Text Box</option>
+              <option value="checkbox">Checkbox</option>
+              <option value="date">Date Field</option>
+              <option value="dropdown">Dropdown Menu</option>
+            </select>
+            <input type="text" id="propFieldName" class="prop-input" placeholder="Field name" />
+          </div>
+
+          <div class="props-group hidden" id="propsEraserControls">
+            <select id="propEraserMode" class="prop-select">
+              <option value="object">Erase Text / Objects on Tap</option>
+              <option value="whiteout">Drag White-Out Patch</option>
+            </select>
+          </div>
+
+          <div class="props-group hidden" id="propsHighlightControls">
+            <label class="prop-label">Color <input type="color" id="propHighlightColor" value="#FDE047" /></label>
+            <label class="prop-label">Opacity <input type="range" id="propHighlightOpacity" min="0.15" max="0.85" step="0.05" value="0.4" class="prop-range" /></label>
+          </div>
+
+          <input type="file" id="editorImageUpload" accept="image/png,image/jpeg,image/webp" hidden />
+
+          <div class="props-right">
+            <button class="prop-btn hidden" id="btnDeleteSelected" title="Delete Selected Item">
+              <i data-lucide="trash-2"></i>
+            </button>
+            <div class="page-nav-pill">
+              <button class="prop-btn" id="btnPrevPage" title="Previous Page"><i data-lucide="chevron-left"></i></button>
+              <span id="pageIndicator" class="page-indicator">1 / 1</span>
+              <button class="prop-btn" id="btnNextPage" title="Next Page"><i data-lucide="chevron-right"></i></button>
+            </div>
+            <div class="zoom-pill">
+              <button class="prop-btn" id="btnZoomOut" title="Zoom Out"><i data-lucide="zoom-out"></i></button>
+              <span id="zoomLabel" class="zoom-label">100%</span>
+              <button class="prop-btn" id="btnZoomIn" title="Zoom In"><i data-lucide="zoom-in"></i></button>
+              <button class="prop-btn" id="btnZoomFit" title="Fit to Screen"><i data-lucide="maximize"></i></button>
+            </div>
+            <button class="prop-btn" id="btnToggleThumbPanel" title="Toggle Pages & Panel">
+              <i data-lucide="panel-right"></i>
+            </button>
+          </div>
+        </div>
+
+        <!-- Editor 3-Column Body -->
+        <div class="editor-body">
+          <aside class="editor-left-rail" aria-label="Editor Modules">
+            <button class="rail-btn active" data-side="edit" title="Edit Document">
+              <i data-lucide="file-pen-line"></i><span>Edit</span>
+            </button>
+            <button class="rail-btn" data-side="convert" title="Convert Active PDF">
+              <i data-lucide="refresh-cw"></i><span>Convert</span>
+            </button>
+            <button class="rail-btn" data-side="translate" title="Translate Document">
+              <i data-lucide="languages"></i><span>Translate</span>
+            </button>
+            <button class="rail-btn" data-side="organize" title="Organize, Reorder, Rotate & Crop Pages">
+              <i data-lucide="layers"></i><span>Organize</span>
+            </button>
+            <button class="rail-btn" data-side="sign" title="E-Sign PDF">
+              <i data-lucide="pen-tool"></i><span>Sign</span>
+            </button>
+            <button class="rail-btn" data-side="fields" title="Add Interactive Form Fields">
+              <i data-lucide="form-input"></i><span>Fields</span>
+            </button>
+            <button class="rail-btn" data-side="share" title="Share or Export ZIP">
+              <i data-lucide="share-2"></i><span>Share</span>
+            </button>
+            <button class="rail-btn" data-side="secure" title="Watermark, Flatten & Secure">
+              <i data-lucide="shield-check"></i><span>Secure</span>
+            </button>
+          </aside>
+
+          <!-- Center Interactive PDF Canvas Stage -->
+          <div class="editor-stage" id="editorStage">
+            <div class="page-wrapper" id="pdfPageWrapper">
+              <canvas id="pdfRenderCanvas"></canvas>
+              <div id="blankDocLayer" class="blank-doc-layer hidden"></div>
+              <div id="textScanLayer" class="text-scan-layer interactive"></div>
+              <div id="objectsLayer" class="objects-layer"></div>
+              <canvas id="drawPreviewCanvas" class="draw-preview-canvas"></canvas>
+              <div id="cropOverlay" class="crop-overlay hidden">
+                <div class="crop-box" id="cropBox">
+                  <div class="crop-handle nw" data-crop-handle="nw"></div>
+                  <div class="crop-handle ne" data-crop-handle="ne"></div>
+                  <div class="crop-handle sw" data-crop-handle="sw"></div>
+                  <div class="crop-handle se" data-crop-handle="se"></div>
+                </div>
+                <div class="crop-actions">
+                  <button class="btn-primary btn-sm" id="btnApplyCropPage">Crop Page</button>
+                  <button class="btn-outline btn-sm" id="btnApplyCropAll">Crop All</button>
+                  <button class="btn-outline btn-sm" id="btnCancelCrop">Cancel</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Right Panel -->
+          <aside class="editor-right-panel" id="editorRightPanel">
+            <div class="right-panel-header">
+              <h3 id="rightPanelTitle">Pages</h3>
+              <button class="prop-btn" id="btnCloseRightPanel" title="Close Panel">
+                <i data-lucide="x"></i>
+              </button>
+            </div>
+            <div class="right-panel-body" id="panelPages">
+              <div id="thumbnailsList" class="thumbnails-list"></div>
+            </div>
+            <div class="right-panel-body hidden" id="panelContextual"></div>
+          </aside>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== VIEW 5: SETTINGS ==================== -->
+    <section id="view-settings" class="app-view">
+      <div class="page-container">
+        <div class="hero-header">
+          <div>
+            <h1 class="page-title">Settings</h1>
+            <p class="page-subtitle">Configure theme, export quality, dedicated offline WebAPK installation, and optional Gemini AI key.</p>
+          </div>
+        </div>
+
+        <div class="settings-grid">
+          <div class="studio-card settings-card">
+            <h3><i data-lucide="palette"></i> Appearance &amp; Quality</h3>
+            <div class="setting-row">
+              <div>
+                <strong>Dark Mode</strong>
+                <p>Switch cleanly between Studio Light and Obsidian Dark themes.</p>
+              </div>
+              <button class="btn-outline btn-sm" id="btnSettingsThemeToggle">Toggle Theme</button>
+            </div>
+            <div class="setting-row">
+              <div>
+                <strong>Render &amp; Image Export Quality</strong>
+                <p>Higher scale preserves sharper images and DOCX visual assets.</p>
+              </div>
+              <select id="settingExportScale" class="prop-select">
+                <option value="1.5">Standard (1.5x)</option>
+                <option value="2" selected>High Quality (2x)</option>
+                <option value="3">Ultra Print (3x)</option>
+              </select>
+            </div>
+            <div class="setting-row">
+              <div>
+                <strong>Show Scanned Text Boxes</strong>
+                <p>Outline all detected editable text blocks when in Edit Text mode.</p>
+              </div>
+              <label class="switch">
+                <input type="checkbox" id="settingShowTextBoxes" checked />
+                <span class="slider"></span>
+              </label>
+            </div>
+          </div>
+
+          <div class="studio-card settings-card">
+            <h3><i data-lucide="wifi-off"></i> Offline App &amp; Storage</h3>
+            <div class="setting-row">
+              <div>
+                <strong>Install Dedicated App (WebAPK)</strong>
+                <p id="pwaInstallHint">Install PDF Editor directly on Android, iOS, or PC to launch full-screen and edit/convert PDFs completely offline.</p>
+              </div>
+              <button class="btn-primary btn-sm" id="btnSettingsInstallPwa">Install App</button>
+            </div>
+            <div class="setting-row">
+              <div>
+                <strong>Local Document Storage</strong>
+                <p id="storageUsageText">Calculating storage...</p>
+              </div>
+              <button class="btn-outline btn-sm" id="btnClearAllStorage">Clear Saved Data</button>
+            </div>
+          </div>
+
+          <div class="studio-card settings-card">
+            <h3><i data-lucide="sparkles"></i> AI Assistant Configuration</h3>
+            <div class="setting-row-col">
+              <div>
+                <strong>Built-in Action Agent (Always Active)</strong>
+                <p>Attach files in the bottom-left AI Assistant to merge, split, compress, convert, watermark, zip, summarize, or extract data offline.</p>
+              </div>
+              <label class="field-label" for="settingGeminiKey">Optional Gemini API Key (Stored locally in your browser only)</label>
+              <div class="inline-form">
+                <input type="password" id="settingGeminiKey" class="text-input" placeholder="AIza... (optional for conversational cloud AI)" />
+                <button class="btn-primary btn-sm" id="btnSaveApiKey">Save Key</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- ==================== INSTALL DEDICATED WEBAPP MODAL ==================== -->
+  <div class="modal-backdrop hidden" id="installAppModal" role="dialog" aria-modal="true" aria-labelledby="installModalTitle">
+    <div class="modal-card modal-sm install-modal-card">
+      <div class="modal-header install-modal-header">
+        <div class="modal-header-text">
+          <h2 id="installModalTitle">Install PDF Editor App</h2>
+        </div>
+        <button class="prop-btn" id="btnCloseInstallModal" aria-label="Close">
+          <i data-lucide="x"></i>
+        </button>
+      </div>
+
+      <div class="modal-body install-modal-body">
+        <p class="install-lead">
+          Install PDF Editor Studio directly on your device for full-screen immersion, offline-ready app shell, and 100% local PDF editing &amp; conversions.
+        </p>
+
+        <button type="button" class="btn-install-onetap" id="btnModalOneTapInstall">
+          Install App Now (One-Tap)
+        </button>
+        <p class="install-status-note hidden" id="installStatusNote"></p>
+
+        <div class="install-guide-list">
+          <div class="install-guide-card" data-os-card="android">
+            <strong>Android (Chrome / Edge / Brave)</strong>
+            <p>Tap the <strong>⋮</strong> menu &rarr; <strong>Add to Home screen</strong> &rarr; <strong>Install</strong> (or <strong>Install app</strong>).</p>
+          </div>
+
+          <div class="install-guide-card" data-os-card="ios">
+            <strong>iOS / iPadOS (Safari)</strong>
+            <p>Tap the <strong>Share icon</strong> (square with arrow) &rarr; <strong>Add to Home Screen</strong>.</p>
+          </div>
+
+          <div class="install-guide-card" data-os-card="desktop">
+            <strong>Windows &amp; macOS (Chrome / Edge / Safari)</strong>
+            <p>Click the <strong>Install App</strong> icon in the address bar (or Safari: <strong>File &rarr; Add to Dock</strong>).</p>
+          </div>
+        </div>
+      </div>
+
+      <div class="modal-footer install-modal-footer">
+        <button class="btn-outline btn-sm" id="btnFooterCloseInstallModal">Close</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== BATCH TOOL / CONVERTER MODAL ==================== -->
+  <div class="modal-backdrop hidden" id="batchToolModal" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="modal-header">
+        <div class="modal-header-text">
+          <h2 id="batchModalTitle">Convert Tool</h2>
+          <p id="batchModalDesc">Upload one or multiple files to process locally.</p>
+        </div>
+        <button class="prop-btn" id="btnCloseBatchModal" aria-label="Close">
+          <i data-lucide="x"></i>
+        </button>
+      </div>
+
+      <div class="modal-body">
+        <div class="batch-dropzone" id="batchDropzone">
+          <input type="file" id="batchFileInput" multiple hidden />
+          <i data-lucide="upload-cloud"></i>
+          <p><strong>Click to upload</strong> or drag &amp; drop files here</p>
+          <span id="batchAcceptedLabel" class="upload-hint">Accepted: .pdf</span>
+        </div>
+
+        <div id="batchFileList" class="batch-file-list hidden"></div>
+        <div id="batchToolOptions" class="batch-tool-options hidden"></div>
+
+        <label class="prop-check batch-zip-toggle" id="batchZipOptionRow">
+          <input type="checkbox" id="batchForceZip" />
+          <span>Bundle output files into a single <strong>.ZIP archive</strong></span>
+        </label>
+
+        <div id="batchProgressWrap" class="progress-wrap hidden">
+          <div class="progress-track"><div class="progress-fill" id="batchProgressFill"></div></div>
+          <span id="batchProgressText">Processing...</span>
+        </div>
+      </div>
+
+      <div class="modal-footer">
+        <button class="btn-outline" id="btnCancelBatchModal">Cancel</button>
+        <button class="btn-primary" id="btnRunBatchTool" disabled>
+          <i data-lucide="play"></i> <span id="batchRunLabel">Process &amp; Download</span>
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== E-SIGNATURE MODAL ==================== -->
+  <div class="modal-backdrop hidden" id="signatureModal" role="dialog" aria-modal="true">
+    <div class="modal-card modal-sm">
+      <div class="modal-header">
+        <div class="modal-header-text">
+          <h2>Create E-Signature</h2>
+          <p>Draw, type, or upload your signature to place on the PDF.</p>
+        </div>
+        <button class="prop-btn" id="btnCloseSignModal"><i data-lucide="x"></i></button>
+      </div>
+      <div class="modal-body">
+        <div class="filter-tabs" id="signModeTabs">
+          <button class="filter-tab active" data-sign-mode="draw">Draw</button>
+          <button class="filter-tab" data-sign-mode="type">Type</button>
+          <button class="filter-tab" data-sign-mode="upload">Upload</button>
+        </div>
+
+        <div id="signPaneDraw">
+          <div class="sign-pad-wrap">
+            <canvas id="signatureCanvas" width="460" height="170"></canvas>
+          </div>
+          <div class="sign-pad-controls">
+            <label class="prop-label">Ink Color <input type="color" id="signInkColor" value="#0f172a" /></label>
+            <button class="btn-outline btn-sm" id="btnClearSignPad">Clear Pad</button>
+          </div>
+        </div>
+
+        <div id="signPaneType" class="hidden">
+          <input type="text" id="signTypeInput" class="text-input" placeholder="Type your full name..." />
+          <div class="sign-font-preview" id="signTypePreview">Your Signature</div>
+          <div class="sign-pad-controls">
+            <select id="signFontSelect" class="prop-select">
+              <option value="'Caveat', cursive">Handwritten Script</option>
+              <option value="'Playfair Display', serif">Classic Italic Serif</option>
+              <option value="'Inter', sans-serif">Clean Executive</option>
+            </select>
+            <input type="color" id="signTypeColor" value="#0f172a" />
+          </div>
+        </div>
+
+        <div id="signPaneUpload" class="hidden">
+          <input type="file" id="signUploadInput" accept="image/png,image/jpeg,image/webp" class="text-input" />
+          <div id="signUploadPreview" class="sign-upload-preview">Upload a transparent PNG or signature photo.</div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn-outline" id="btnCancelSignModal">Cancel</button>
+        <button class="btn-primary" id="btnApplySignature">Place Signature on PDF</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== FLOATING AI ASSISTANT (BOTTOM-LEFT) ==================== -->
+  <button class="ai-fab" id="aiFabBtn" title="PDF AI Assistant — Chat & Run PDF Actions" aria-label="Open AI Assistant">
+    <i data-lucide="sparkles"></i>
+    <span class="ai-fab-label">AI</span>
+  </button>
+
+  <div class="ai-drawer hidden" id="aiDrawer" role="complementary" aria-label="AI Assistant">
+    <div class="ai-drawer-header">
+      <div class="ai-title-wrap">
+        <span class="ai-dot"></span>
+        <div>
+          <strong>PDF AI Assistant</strong>
+          <small id="aiModeLabel">Action Agent Ready</small>
+        </div>
+      </div>
+      <button class="icon-btn-dark icon-btn-xs" id="btnCloseAiDrawer" aria-label="Close AI Assistant">
+        <i data-lucide="x"></i>
+      </button>
+    </div>
+
+    <div class="ai-quick-chips">
+      <button class="ai-chip" data-ai-prompt="Convert to Word">→ Word</button>
+      <button class="ai-chip" data-ai-prompt="Compress PDF">Compress</button>
+      <button class="ai-chip" data-ai-prompt="Merge my files">Merge</button>
+      <button class="ai-chip" data-ai-prompt="Split PDF">Split</button>
+      <button class="ai-chip" data-ai-prompt="Convert to JPG">→ JPG</button>
+      <button class="ai-chip" data-ai-prompt="Summarize PDF">Summarize</button>
+    </div>
+
+    <div class="ai-messages" id="aiMessages">
+      <div class="ai-msg bot">
+        Hi! Attach any files with the 📎 button (or use your loaded PDF) and tell me what to do — e.g. <strong>"convert to Word"</strong>, <strong>"merge these"</strong>, <strong>"reduce file size"</strong>, <strong>"split pages 1-2"</strong>, <strong>"add watermark DRAFT"</strong>, or <strong>"summarize"</strong>.
+      </div>
+    </div>
+
+    <div id="aiAttachedBar" class="ai-attached-bar hidden"></div>
+
+    <form class="ai-input-bar" id="aiChatForm">
+      <input type="file" id="aiFileInput" multiple hidden />
+      <button type="button" class="ai-attach-btn" id="btnAiAttach" title="Attach files for conversion, merge, compress, etc.">
+        <i data-lucide="paperclip"></i>
+      </button>
+      <input type="text" id="aiChatInput" placeholder="Ask or command (e.g. compress, to word)..." autocomplete="off" />
+      <button type="submit" class="ai-send-btn" aria-label="Send">
+        <i data-lucide="send"></i>
+      </button>
+    </form>
+  </div>
+
+  <!-- ==================== GLOBAL LOADING OVERLAY & TOASTS ==================== -->
+  <div class="loading-overlay hidden" id="globalLoader">
+    <div class="loader-box">
+      <div class="spinner"></div>
+      <p id="globalLoaderText">Processing PDF...</p>
+    </div>
+  </div>
+
+  <div class="toast-container" id="toastContainer" aria-live="polite"></div>
+
+  <div id="offscreenRenderHost" class="offscreen-host" aria-hidden="true"></div>
+
+  <!-- ==================== APPLICATION SCRIPTS ==================== -->
+  <script src="./js/config.js" defer></script>
+  <script src="./js/editor-core.js" defer></script>
+  <script src="./js/editor-tools.js" defer></script>
+  <script src="./js/pdf-export.js" defer></script>
+  <script src="./js/converters.js" defer></script>
+  <script src="./js/app.js" defer></script>
+</body>
+</html>
