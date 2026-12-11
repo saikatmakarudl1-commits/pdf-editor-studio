@@ -1,9 +1,18 @@
 /* ==========================================================================
-   PDF Editor Studio v2.1 — Core Config, State, File Validation & Offline Vault
+   PDF Editor Studio v3.1 — Core Config, State, Sanitization, AssetStore & Vault
    ========================================================================== */
 
 (function () {
   'use strict';
+
+  function readStorage(key, fallback) {
+    try {
+      const val = localStorage.getItem(key);
+      return val !== null ? val : fallback;
+    } catch (_) {
+      return fallback;
+    }
+  }
 
   if (window.pdfjsLib) {
     window.pdfjsLib.GlobalWorkerOptions.workerSrc =
@@ -32,14 +41,53 @@
     undoStack: [],
     redoStack: [],
     maxHistory: 50,
+    structuralUndoStack: [],
+    maxStructuralHistory: 5,
     dirty: false,
     cropActive: false,
     deferredInstallPrompt: null,
     settings: {
-      theme: localStorage.getItem('pdfstudio_theme') || 'light',
-      exportScale: parseFloat(localStorage.getItem('pdfstudio_export_scale') || '2'),
-      showTextBoxes: localStorage.getItem('pdfstudio_show_boxes') !== 'false',
-      geminiKey: localStorage.getItem('pdfstudio_gemini_key') || ''
+      theme: readStorage('pdfstudio_theme', 'light'),
+      exportScale: parseFloat(readStorage('pdfstudio_export_scale', '2')) || 2,
+      showTextBoxes: readStorage('pdfstudio_show_boxes', 'true') !== 'false',
+      geminiKey: readStorage('pdfstudio_gemini_key', ''),
+      geminiModel: readStorage('pdfstudio_gemini_model', 'gemini-2.5-flash') || 'gemini-2.5-flash'
+    }
+  };
+
+  // In-memory store for large Base64 data URLs so Undo/Redo snapshots only hold short assetId keys
+  window.AssetStore = {
+    _byId: new Map(),
+    _byDataUrl: new Map(),
+    _seq: 1,
+
+    put(dataUrl) {
+      if (!dataUrl || typeof dataUrl !== 'string') return null;
+      const existing = this._byDataUrl.get(dataUrl);
+      if (existing) return existing;
+      const id = `asset_${Date.now().toString(36)}_${this._seq++}`;
+      this._byId.set(id, dataUrl);
+      this._byDataUrl.set(dataUrl, id);
+      return id;
+    },
+
+    get(assetId) {
+      if (!assetId) return null;
+      return this._byId.get(assetId) || null;
+    },
+
+    resolve(item) {
+      if (!item) return null;
+      if (item.assetId) {
+        const stored = this.get(item.assetId);
+        if (stored) return stored;
+      }
+      return item.dataUrl || null;
+    },
+
+    clear() {
+      this._byId.clear();
+      this._byDataUrl.clear();
     }
   };
 
@@ -138,6 +186,85 @@
         .replace(/>/g, '&gt;')
         .replace(/"/g, '&quot;')
         .replace(/'/g, '&#39;');
+    },
+
+    sanitizeRichHtml(html) {
+      if (html === null || html === undefined || html === '') return '';
+      const str = String(html);
+      const ALLOWED_TAGS = new Set(['b', 'strong', 'i', 'em', 'u', 'br', 'div', 'p', 'span', 'font']);
+      const DROP_TAGS = new Set([
+        'script', 'style', 'iframe', 'object', 'embed', 'noscript',
+        'template', 'svg', 'math', 'meta', 'link', 'base', 'textarea', 'title'
+      ]);
+      const ALLOWED_CSS = ['font-weight', 'font-style', 'color', 'font-size', 'font-family', 'text-align'];
+      const UNSAFE_CSS = /url\s*\(|expression\s*\(|javascript:|@import|[<>]/i;
+
+      const parsed = new DOMParser().parseFromString(str, 'text/html');
+      const cleanRoot = document.createElement('div');
+
+      const walk = (srcNode, destParent) => {
+        for (const child of srcNode.childNodes) {
+          if (child.nodeType === 3) {
+            destParent.appendChild(document.createTextNode(child.nodeValue || ''));
+            continue;
+          }
+          if (child.nodeType !== 1) continue;
+
+          const tag = child.tagName.toLowerCase();
+          if (DROP_TAGS.has(tag)) continue;
+
+          if (!ALLOWED_TAGS.has(tag)) {
+            walk(child, destParent);
+            continue;
+          }
+
+          const cleanEl = document.createElement(tag);
+          if (tag === 'br') {
+            destParent.appendChild(cleanEl);
+            continue;
+          }
+
+          if (child.style) {
+            for (const prop of ALLOWED_CSS) {
+              const val = child.style.getPropertyValue(prop);
+              if (val && !UNSAFE_CSS.test(val)) {
+                cleanEl.style.setProperty(prop, val);
+              }
+            }
+          }
+
+          if (child.hasAttribute('data-pdf-font-size')) {
+            const parsedSize = parseFloat(child.getAttribute('data-pdf-font-size'));
+            if (Number.isFinite(parsedSize) && parsedSize >= 1 && parsedSize <= 500) {
+              cleanEl.setAttribute('data-pdf-font-size', String(parsedSize));
+            }
+          }
+
+          if (child.hasAttribute('data-pdf-font-family')) {
+            const fam = String(child.getAttribute('data-pdf-font-family') || '').trim();
+            if (fam && /^[A-Za-z0-9 _-]+$/.test(fam)) {
+              cleanEl.setAttribute('data-pdf-font-family', fam);
+            }
+          }
+
+          if (tag === 'font') {
+            const c = (child.getAttribute('color') || '').trim();
+            if (c && /^#[0-9a-fA-F]{3,8}$|^(?:rgb|hsl)a?\(\s*[0-9.,%\s]+\)$|^[a-zA-Z]{3,24}$/.test(c)) {
+              cleanEl.setAttribute('color', c);
+            }
+            const f = (child.getAttribute('face') || '').trim();
+            if (f && !/[<>;"']/.test(f)) {
+              cleanEl.setAttribute('face', f);
+            }
+          }
+
+          walk(child, cleanEl);
+          destParent.appendChild(cleanEl);
+        }
+      };
+
+      walk(parsed.body, cleanRoot);
+      return cleanRoot.innerHTML;
     }
   };
 
@@ -325,12 +452,32 @@
   };
 
   window.HistoryManager = {
+    compactAssetItem(item) {
+      if (!item || typeof item !== 'object') return item;
+      const copy = { ...item };
+      if (copy.dataUrl) {
+        if (!copy.assetId) copy.assetId = window.AssetStore.put(copy.dataUrl);
+        delete copy.dataUrl;
+      }
+      return copy;
+    },
+
     captureSnapshot() {
+      const compactObjects = {};
+      for (const [pageKey, list] of Object.entries(window.AppState.objectsByPage || {})) {
+        compactObjects[pageKey] = Array.isArray(list)
+          ? list.map((obj) => this.compactAssetItem(obj))
+          : [];
+      }
+      const compactWatermarks = Array.isArray(window.AppState.watermarks)
+        ? window.AppState.watermarks.map((wm) => this.compactAssetItem(wm))
+        : [];
+
       return JSON.stringify({
         scannedTextByPage: window.AppState.scannedTextByPage,
         docCanvasByPage: window.AppState.docCanvasByPage,
-        objectsByPage: window.AppState.objectsByPage,
-        watermarks: window.AppState.watermarks,
+        objectsByPage: compactObjects,
+        watermarks: compactWatermarks,
         fileName: window.AppState.fileName
       });
     },
@@ -347,8 +494,13 @@
     },
 
     undo() {
-      const { undoStack, redoStack } = window.AppState;
-      if (undoStack.length <= 1) return;
+      const { undoStack, redoStack, structuralUndoStack } = window.AppState;
+      if (undoStack.length <= 1) {
+        if (structuralUndoStack && structuralUndoStack.length > 0 && window.EditorTools?.undoPdfStructure) {
+          window.EditorTools.undoPdfStructure();
+        }
+        return;
+      }
       redoStack.push(undoStack.pop());
       this.applySnapshot(undoStack[undoStack.length - 1]);
       this.syncButtons();
@@ -365,13 +517,49 @@
       window.UI.toast('Redid action', 'info', 1500);
     },
 
-    applySnapshot(jsonStr) {
+    applySnapshot(jsonStr, skipRender = false) {
       try {
         const data = JSON.parse(jsonStr);
-        window.AppState.scannedTextByPage = data.scannedTextByPage || {};
-        window.AppState.docCanvasByPage = data.docCanvasByPage || {};
-        window.AppState.objectsByPage = data.objectsByPage || {};
-        window.AppState.watermarks = data.watermarks || [];
+        const scanned = data.scannedTextByPage || {};
+        for (const blocks of Object.values(scanned)) {
+          if (!Array.isArray(blocks)) continue;
+          for (const b of blocks) {
+            if (b && b.html !== undefined) b.html = window.UI.sanitizeRichHtml(b.html);
+          }
+        }
+
+        const docCanvas = data.docCanvasByPage || {};
+        for (const docData of Object.values(docCanvas)) {
+          if (docData && docData.html !== undefined) {
+            docData.html = window.UI.sanitizeRichHtml(docData.html);
+          }
+        }
+
+        const objs = data.objectsByPage || {};
+        for (const list of Object.values(objs)) {
+          if (!Array.isArray(list)) continue;
+          for (const obj of list) {
+            if (!obj) continue;
+            if (obj.html !== undefined) obj.html = window.UI.sanitizeRichHtml(obj.html);
+            if (obj.dataUrl && !obj.assetId) {
+              obj.assetId = window.AssetStore.put(obj.dataUrl);
+              delete obj.dataUrl;
+            }
+          }
+        }
+
+        const wms = Array.isArray(data.watermarks) ? data.watermarks : [];
+        for (const wm of wms) {
+          if (wm && wm.dataUrl && !wm.assetId) {
+            wm.assetId = window.AssetStore.put(wm.dataUrl);
+            delete wm.dataUrl;
+          }
+        }
+
+        window.AppState.scannedTextByPage = scanned;
+        window.AppState.docCanvasByPage = docCanvas;
+        window.AppState.objectsByPage = objs;
+        window.AppState.watermarks = wms;
         if (data.fileName) {
           window.AppState.fileName = data.fileName;
           const inp = document.getElementById('docNameInput');
@@ -379,7 +567,8 @@
         }
         window.AppState.selectedObjId = null;
         window.AppState.selectedTextBlockId = null;
-        if (window.EditorCore) {
+        document.getElementById('btnDeleteSelected')?.classList.add('hidden');
+        if (!skipRender && window.EditorCore) {
           window.EditorCore.renderBlankDocLayer(window.AppState.currentPage);
           window.EditorCore.renderTextScanLayer(window.AppState.currentPage);
           window.EditorCore.renderObjectsLayer(window.AppState.currentPage);
@@ -398,7 +587,8 @@
     syncButtons() {
       const btnUndo = document.getElementById('btnUndo');
       const btnRedo = document.getElementById('btnRedo');
-      if (btnUndo) btnUndo.disabled = window.AppState.undoStack.length <= 1;
+      const hasStruct = (window.AppState.structuralUndoStack?.length || 0) > 0;
+      if (btnUndo) btnUndo.disabled = window.AppState.undoStack.length <= 1 && !hasStruct;
       if (btnRedo) btnRedo.disabled = window.AppState.redoStack.length === 0;
     }
   };

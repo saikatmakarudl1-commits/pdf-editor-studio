@@ -40,7 +40,7 @@
     // Parses rich HTML (from partial inline formatting like "CCU <b>06:35</b>") into lines of styled runs
     extractStyledLinesFromHtml(html, baseStyle) {
       const host = document.createElement('div');
-      host.innerHTML = html || '';
+      host.innerHTML = window.UI?.sanitizeRichHtml ? window.UI.sanitizeRichHtml(html || '') : (html || '');
 
       const lines = [[]];
       const pushLine = () => lines.push([]);
@@ -230,9 +230,44 @@
       return group.regular;
     },
 
+    viewportToPdfPoint(x, y, cropBox, rotAngle = 0) {
+      const cx = cropBox?.x || 0;
+      const cy = cropBox?.y || 0;
+      const cw = cropBox?.width || 595.28;
+      const ch = cropBox?.height || 841.89;
+      const angle = ((rotAngle || 0) % 360 + 360) % 360;
+
+      if (angle === 90) {
+        return { x: cx + y, y: cy + x };
+      }
+      if (angle === 180) {
+        return { x: cx + cw - x, y: cy + y };
+      }
+      if (angle === 270) {
+        return { x: cx + cw - y, y: cy + ch - x };
+      }
+      return { x: cx + x, y: cy + ch - y };
+    },
+
+    viewportToPdfRect(x, y, width, height, cropBox, rotAngle = 0) {
+      const p1 = this.viewportToPdfPoint(x, y, cropBox, rotAngle);
+      const p2 = this.viewportToPdfPoint(x + width, y + height, cropBox, rotAngle);
+      return {
+        x: Math.min(p1.x, p2.x),
+        y: Math.min(p1.y, p2.y),
+        width: Math.abs(p2.x - p1.x),
+        height: Math.abs(p2.y - p1.y)
+      };
+    },
+
     // Draws an array of styled inline runs sequentially on a single baseline with alignment support
-    async drawStyledRunLine(pdfDoc, page, fonts, runs, x, baselineTopY, boxWidth, align, toPdfY) {
-      const { rgb } = window.PDFLib;
+    async drawStyledRunLine(pdfDoc, page, fonts, runs, x, baselineTopY, boxWidth, align, coordOrFn) {
+      const { rgb, degrees } = window.PDFLib;
+      const isCoord = typeof coordOrFn === 'object' && coordOrFn !== null;
+      const cropBox = isCoord ? coordOrFn.cropBox : null;
+      const rotAngle = isCoord ? coordOrFn.rotAngle || 0 : 0;
+      const toPdfY = typeof coordOrFn === 'function' ? coordOrFn : null;
+
       const prepared = [];
       let totalWidth = 0;
 
@@ -260,19 +295,28 @@
       for (const item of prepared) {
         if (item.kind === 'vector') {
           const fg = window.UI.hexToRgb01(item.color || '#111111');
+          const pt = isCoord
+            ? this.viewportToPdfPoint(cursorX, baselineTopY, cropBox, rotAngle)
+            : { x: cursorX, y: toPdfY(baselineTopY) };
           page.drawText(item.text, {
-            x: cursorX,
-            y: toPdfY(baselineTopY),
+            x: pt.x,
+            y: pt.y,
             size: item.fontSize,
             font: item.font,
-            color: rgb(fg.r, fg.g, fg.b)
+            color: rgb(fg.r, fg.g, fg.b),
+            ...(rotAngle ? { rotate: degrees(rotAngle) } : {})
           });
         } else {
+          const imgTopY = baselineTopY - item.fontSize * 0.84;
+          const pt = isCoord
+            ? this.viewportToPdfPoint(cursorX, imgTopY + item.height, cropBox, rotAngle)
+            : { x: cursorX, y: toPdfY(imgTopY, item.height) };
           page.drawImage(item.img, {
-            x: cursorX,
-            y: toPdfY(baselineTopY - item.fontSize * 0.84, item.height),
+            x: pt.x,
+            y: pt.y,
             width: item.width,
-            height: item.height
+            height: item.height,
+            ...(rotAngle ? { rotate: degrees(rotAngle) } : {})
           });
         }
         cursorX += item.width;
@@ -323,14 +367,17 @@
       for (let idx = 0; idx < pages.length; idx++) {
         const pageNum = idx + 1;
         const page = pages[idx];
-        const { width: pageW, height: pageH } = page.getSize();
-        const toPdfY = (topY, h = 0) => pageH - topY - h;
+        const cropBox = page.getCropBox() || page.getMediaBox();
+        const rotAngle = ((page.getRotation()?.angle || 0) % 360 + 360) % 360;
+        const vpW = rotAngle === 90 || rotAngle === 270 ? cropBox.height : cropBox.width;
+        const vpH = rotAngle === 90 || rotAngle === 270 ? cropBox.width : cropBox.height;
+        const coordCtx = { cropBox, rotAngle };
 
         // 0. Export Word-style direct text typed on blank pages (with partial inline styles)
         const blankData = window.AppState.docCanvasByPage[pageNum];
         if (blankData && blankData.html && blankData.html.replace(/<[^>]+>/g, '').trim()) {
           const margin = 48;
-          const maxW = pageW - margin * 2;
+          const maxW = vpW - margin * 2;
           const baseSize = blankData.fontSize || 14;
           const styledParas = this.extractStyledLinesFromHtml(blankData.html, blankData);
 
@@ -343,9 +390,9 @@
             const paraAlign = paraRuns[0].align || blankData.align || 'left';
             const subLines = this.wrapStyledRunLine(paraRuns, fonts, maxW);
             for (const subRuns of subLines) {
-              if (cursorTop > pageH - margin) break;
+              if (cursorTop > vpH - margin) break;
               const lineFontSize = Math.max(baseSize, ...subRuns.map((r) => r.fontSize || baseSize));
-              await this.drawStyledRunLine(pdfDoc, page, fonts, subRuns, margin, cursorTop, maxW, paraAlign, toPdfY);
+              await this.drawStyledRunLine(pdfDoc, page, fonts, subRuns, margin, cursorTop, maxW, paraAlign, coordCtx);
               cursorTop += lineFontSize * 1.42;
             }
           }
@@ -358,11 +405,19 @@
 
           // Tight interior-matched background patch strictly over original glyph area
           const bg = window.UI.hexToRgb01(b.bgColor || '#FFFFFF');
+          const patchRect = this.viewportToPdfRect(
+            Math.max(0, b.origX - 0.5),
+            Math.max(0, b.origY - 0.4),
+            b.origW + 1.5,
+            b.origH + 1.0,
+            cropBox,
+            rotAngle
+          );
           page.drawRectangle({
-            x: Math.max(0, b.origX - 0.5),
-            y: toPdfY(b.origY + b.origH + 0.6),
-            width: b.origW + 1.5,
-            height: b.origH + 1.0,
+            x: patchRect.x,
+            y: patchRect.y,
+            width: patchRect.width,
+            height: patchRect.height,
             color: rgb(bg.r, bg.g, bg.b)
           });
 
@@ -386,7 +441,7 @@
               baseBaselineY + li * b.fontSize * 1.2,
               b.width,
               b.align || 'left',
-              toPdfY
+              coordCtx
             );
           }
         }
@@ -411,43 +466,66 @@
                 obj.y + (li + 1) * fSize * 1.15,
                 obj.width,
                 obj.align || 'left',
-                toPdfY
+                coordCtx
               );
             }
           } else if (obj.type === 'redact') {
-            page.drawRectangle({ x: obj.x, y: toPdfY(obj.y, obj.height), width: obj.width, height: obj.height, color: rgb(0, 0, 0) });
+            const r = this.viewportToPdfRect(obj.x, obj.y, obj.width, obj.height, cropBox, rotAngle);
+            page.drawRectangle({ x: r.x, y: r.y, width: r.width, height: r.height, color: rgb(0, 0, 0) });
           } else if (obj.type === 'whiteout') {
             const c = window.UI.hexToRgb01(obj.color || '#FFFFFF');
-            page.drawRectangle({ x: obj.x, y: toPdfY(obj.y, obj.height), width: obj.width, height: obj.height, color: rgb(c.r, c.g, c.b) });
+            const r = this.viewportToPdfRect(obj.x, obj.y, obj.width, obj.height, cropBox, rotAngle);
+            page.drawRectangle({ x: r.x, y: r.y, width: r.width, height: r.height, color: rgb(c.r, c.g, c.b) });
           } else if (obj.type === 'highlight') {
             const c = window.UI.hexToRgb01(obj.color || '#FDE047');
-            page.drawRectangle({ x: obj.x, y: toPdfY(obj.y, obj.height), width: obj.width, height: obj.height, color: rgb(c.r, c.g, c.b), opacity: obj.opacity ?? 0.4 });
+            const r = this.viewportToPdfRect(obj.x, obj.y, obj.width, obj.height, cropBox, rotAngle);
+            page.drawRectangle({ x: r.x, y: r.y, width: r.width, height: r.height, color: rgb(c.r, c.g, c.b), opacity: obj.opacity ?? 0.4 });
           } else if (obj.type === 'underline') {
             const c = window.UI.hexToRgb01(obj.color || '#DC2626');
-            const yLine = toPdfY(obj.y + obj.height);
-            page.drawLine({ start: { x: obj.x, y: yLine }, end: { x: obj.x + obj.width, y: yLine }, thickness: obj.strokeWidth || 2, color: rgb(c.r, c.g, c.b) });
+            const p1 = this.viewportToPdfPoint(obj.x, obj.y + obj.height, cropBox, rotAngle);
+            const p2 = this.viewportToPdfPoint(obj.x + obj.width, obj.y + obj.height, cropBox, rotAngle);
+            page.drawLine({ start: p1, end: p2, thickness: obj.strokeWidth || 2, color: rgb(c.r, c.g, c.b) });
           } else if (obj.type === 'strikeout') {
             const c = window.UI.hexToRgb01(obj.color || '#DC2626');
-            const yLine = toPdfY(obj.y + obj.height / 2);
-            page.drawLine({ start: { x: obj.x, y: yLine }, end: { x: obj.x + obj.width, y: yLine }, thickness: obj.strokeWidth || 2, color: rgb(c.r, c.g, c.b) });
+            const p1 = this.viewportToPdfPoint(obj.x, obj.y + obj.height / 2, cropBox, rotAngle);
+            const p2 = this.viewportToPdfPoint(obj.x + obj.width, obj.y + obj.height / 2, cropBox, rotAngle);
+            page.drawLine({ start: p1, end: p2, thickness: obj.strokeWidth || 2, color: rgb(c.r, c.g, c.b) });
           } else if (obj.type === 'stamp') {
             const c = window.UI.hexToRgb01(obj.color || '#DC2626');
             const font = fonts.Helvetica.bold;
             const label = this.sanitizeWinAnsi(obj.text || 'APPROVED');
             const fSize = Math.max(11, obj.height * 0.42);
             const tw = font.widthOfTextAtSize(label, fSize);
+            const stampRot = rotAngle - (obj.rotation || -8);
+            const boxOrigin = this.viewportToPdfPoint(obj.x, obj.y + obj.height, cropBox, rotAngle);
+            const textOrigin = this.viewportToPdfPoint(
+              obj.x + Math.max(6, (obj.width - tw) / 2),
+              obj.y + obj.height * 0.68,
+              cropBox,
+              rotAngle
+            );
             page.drawRectangle({
-              x: obj.x, y: toPdfY(obj.y, obj.height), width: obj.width, height: obj.height,
+              x: boxOrigin.x, y: boxOrigin.y, width: obj.width, height: obj.height,
               borderColor: rgb(c.r, c.g, c.b), borderWidth: 2.5, color: rgb(1, 1, 1), opacity: 0.72,
-              rotate: degrees(-(obj.rotation || -8))
+              rotate: degrees(stampRot)
             });
             page.drawText(label, {
-              x: obj.x + Math.max(6, (obj.width - tw) / 2), y: toPdfY(obj.y + obj.height * 0.68),
-              size: fSize, font, color: rgb(c.r, c.g, c.b), rotate: degrees(-(obj.rotation || -8))
+              x: textOrigin.x, y: textOrigin.y,
+              size: fSize, font, color: rgb(c.r, c.g, c.b), rotate: degrees(stampRot)
             });
-          } else if ((obj.type === 'image' || obj.type === 'signature') && obj.dataUrl) {
-            const img = await this.embedDataUrlImage(pdfDoc, obj.dataUrl);
-            page.drawImage(img, { x: obj.x, y: toPdfY(obj.y, obj.height), width: obj.width, height: obj.height });
+          } else if (obj.type === 'image' || obj.type === 'signature') {
+            const imgDataUrl = window.AssetStore?.resolve(obj) || obj.dataUrl;
+            if (imgDataUrl) {
+              const img = await this.embedDataUrlImage(pdfDoc, imgDataUrl);
+              const pt = this.viewportToPdfPoint(obj.x, obj.y + obj.height, cropBox, rotAngle);
+              page.drawImage(img, {
+                x: pt.x,
+                y: pt.y,
+                width: obj.width,
+                height: obj.height,
+                ...(rotAngle ? { rotate: degrees(rotAngle) } : {})
+              });
+            }
           } else if (obj.type === 'shape') {
             const sc = window.UI.hexToRgb01(obj.strokeColor || '#DC2626');
             const fc = window.UI.hexToRgb01(obj.fillColor || '#ffffff');
@@ -455,29 +533,33 @@
             const fillOpt = obj.fillTransparent ? {} : { color: rgb(fc.r, fc.g, fc.b) };
 
             if (obj.shapeType === 'ellipse') {
+              const center = this.viewportToPdfPoint(obj.x + obj.width / 2, obj.y + obj.height / 2, cropBox, rotAngle);
+              const swapAxes = rotAngle === 90 || rotAngle === 270;
               page.drawEllipse({
-                x: obj.x + obj.width / 2, y: toPdfY(obj.y + obj.height / 2),
-                xScale: obj.width / 2, yScale: obj.height / 2,
+                x: center.x, y: center.y,
+                xScale: (swapAxes ? obj.height : obj.width) / 2,
+                yScale: (swapAxes ? obj.width : obj.height) / 2,
                 borderColor: rgb(sc.r, sc.g, sc.b), borderWidth: sw, ...fillOpt
               });
             } else if (obj.shapeType === 'line' || obj.shapeType === 'arrow') {
-              const x1 = obj.x, y1 = toPdfY(obj.y + obj.height);
-              const x2 = obj.x + obj.width, y2 = toPdfY(obj.y);
-              page.drawLine({ start: { x: x1, y: y1 }, end: { x: x2, y: y2 }, thickness: sw, color: rgb(sc.r, sc.g, sc.b) });
+              const p1 = this.viewportToPdfPoint(obj.x, obj.y + obj.height, cropBox, rotAngle);
+              const p2 = this.viewportToPdfPoint(obj.x + obj.width, obj.y, cropBox, rotAngle);
+              page.drawLine({ start: p1, end: p2, thickness: sw, color: rgb(sc.r, sc.g, sc.b) });
               if (obj.shapeType === 'arrow') {
-                const angle = Math.atan2(y2 - y1, x2 - x1);
+                const angle = Math.atan2(p2.y - p1.y, p2.x - p1.x);
                 const head = Math.max(10, sw * 3.5);
                 for (const delta of [Math.PI * 0.82, -Math.PI * 0.82]) {
                   page.drawLine({
-                    start: { x: x2, y: y2 },
-                    end: { x: x2 + Math.cos(angle + delta) * head, y: y2 + Math.sin(angle + delta) * head },
+                    start: p2,
+                    end: { x: p2.x + Math.cos(angle + delta) * head, y: p2.y + Math.sin(angle + delta) * head },
                     thickness: sw, color: rgb(sc.r, sc.g, sc.b)
                   });
                 }
               }
             } else {
+              const r = this.viewportToPdfRect(obj.x, obj.y, obj.width, obj.height, cropBox, rotAngle);
               page.drawRectangle({
-                x: obj.x, y: toPdfY(obj.y, obj.height), width: obj.width, height: obj.height,
+                x: r.x, y: r.y, width: r.width, height: r.height,
                 borderColor: rgb(sc.r, sc.g, sc.b), borderWidth: sw, ...fillOpt
               });
             }
@@ -485,15 +567,18 @@
             const sc = window.UI.hexToRgb01(obj.strokeColor || '#DC2626');
             const sw = obj.strokeWidth || 3;
             for (let k = 1; k < obj.points.length; k++) {
+              const start = this.viewportToPdfPoint(obj.points[k - 1].x, obj.points[k - 1].y, cropBox, rotAngle);
+              const end = this.viewportToPdfPoint(obj.points[k].x, obj.points[k].y, cropBox, rotAngle);
               page.drawLine({
-                start: { x: obj.points[k - 1].x, y: toPdfY(obj.points[k - 1].y) },
-                end: { x: obj.points[k].x, y: toPdfY(obj.points[k].y) },
+                start,
+                end,
                 thickness: sw, color: rgb(sc.r, sc.g, sc.b)
               });
             }
           } else if (obj.type === 'field') {
             const uniqueName = `${(obj.fieldName || 'field').replace(/\W+/g, '_')}_p${pageNum}_${obj.id.slice(-4)}`;
-            const boxOpts = { x: obj.x, y: toPdfY(obj.y, obj.height), width: obj.width, height: obj.height };
+            const fr = this.viewportToPdfRect(obj.x, obj.y, obj.width, obj.height, cropBox, rotAngle);
+            const boxOpts = { x: fr.x, y: fr.y, width: fr.width, height: fr.height };
             if (obj.fieldType === 'checkbox') {
               form.createCheckBox(uniqueName).addToPage(page, boxOpts);
             } else if (obj.fieldType === 'dropdown') {
@@ -510,13 +595,17 @@
 
         // 3. Export Watermarks
         for (const wm of window.AppState.watermarks) {
-          if (wm.kind === 'image' && wm.dataUrl) {
-            const img = await this.embedDataUrlImage(pdfDoc, wm.dataUrl);
-            const drawW = pageW * (wm.scale || 0.45);
+          const wmImgUrl = wm.kind === 'image' ? (window.AssetStore?.resolve(wm) || wm.dataUrl) : null;
+          if (wm.kind === 'image' && wmImgUrl) {
+            const img = await this.embedDataUrlImage(pdfDoc, wmImgUrl);
+            const drawW = vpW * (wm.scale || 0.45);
             const drawH = (img.height / img.width) * drawW;
+            const vx = (vpW - drawW) / 2;
+            const vy = (vpH - drawH) / 2;
+            const pt = this.viewportToPdfPoint(vx, vy + drawH, cropBox, rotAngle);
             page.drawImage(img, {
-              x: (pageW - drawW) / 2, y: (pageH - drawH) / 2, width: drawW, height: drawH,
-              opacity: wm.opacity ?? 0.22, rotate: degrees(-(wm.rotation || -30))
+              x: pt.x, y: pt.y, width: drawW, height: drawH,
+              opacity: wm.opacity ?? 0.22, rotate: degrees(rotAngle - (wm.rotation || -30))
             });
           } else {
             const c = window.UI.hexToRgb01(wm.color || '#DC2626');
@@ -524,10 +613,13 @@
             const label = this.sanitizeWinAnsi(wm.text || 'CONFIDENTIAL');
             const font = fonts.Helvetica.bold;
             const tw = font.widthOfTextAtSize(label, fSize);
+            const vx = Math.max(20, (vpW - tw * 0.78) / 2);
+            const vy = vpH * 0.55;
+            const pt = this.viewportToPdfPoint(vx, vy, cropBox, rotAngle);
             page.drawText(label, {
-              x: Math.max(20, (pageW - tw * 0.78) / 2), y: pageH * 0.45,
+              x: pt.x, y: pt.y,
               size: fSize, font, color: rgb(c.r, c.g, c.b), opacity: wm.opacity ?? 0.22,
-              rotate: degrees(-(wm.rotation || -35))
+              rotate: degrees(rotAngle - (wm.rotation || -35))
             });
           }
         }

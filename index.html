@@ -30,7 +30,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Caveat:wght@600&family=Inter:ital,wght@0,400;0,500;0,600;0,700;0,800;1,400;1,700&family=JetBrains+Mono:wght@400;500;700&family=Plus+Jakarta+Sans:wght@600;700;800&family=Playfair+Display:ital,wght@0,600;1,600&family=Roboto:ital,wght@0,400;0,500;0,700;1,400;1,700&display=swap" rel="stylesheet" />
 
-  <link rel="stylesheet" href="./css/styles.css" />
+  <link rel="stylesheet" href="/css/styles.css" />
 
   <!-- Client-Side Engines (Pre-cached offline by Service Worker) -->
   <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js" defer></script>
@@ -663,6 +663,13 @@
                 <input type="password" id="settingGeminiKey" class="text-input" placeholder="AIza... (optional for conversational cloud AI)" />
                 <button class="btn-primary btn-sm" id="btnSaveApiKey">Save Key</button>
               </div>
+              <label class="field-label" for="settingGeminiModel">Gemini Model</label>
+              <select id="settingGeminiModel" class="prop-select" style="max-width:320px;">
+                <option value="gemini-2.5-flash">Gemini 2.5 Flash (Default)</option>
+                <option value="gemini-2.5-flash-lite">Gemini 2.5 Flash-Lite (Fastest)</option>
+                <option value="gemini-2.5-pro">Gemini 2.5 Pro (Complex Tasks)</option>
+                <option value="gemini-2.0-flash">Gemini 2.0 Flash (Legacy)</option>
+              </select>
             </div>
           </div>
         </div>
@@ -874,11 +881,11 @@
   <div id="offscreenRenderHost" class="offscreen-host" aria-hidden="true"></div>
 
   <!-- ==================== APPLICATION SCRIPTS ==================== -->
-  <script src="./js/config.js" defer></script>
-  <script src="./js/editor-core.js" defer></script>
-  <script src="./js/editor-tools.js" defer></script>
-  <script src="./js/pdf-export.js" defer></script>
-  <script src="./js/converters.js" defer></script>
-  <script src="./js/app.js" defer></script>
+  <script src="/js/config.js" defer></script>
+  <script src="/js/editor-core.js" defer></script>
+  <script src="/js/editor-tools.js" defer></script>
+  <script src="/js/pdf-export.js" defer></script>
+  <script src="/js/converters.js" defer></script>
+  <script src="/js/app.js" defer></script>
 </body>
 </html>

@@ -97,7 +97,7 @@
   function applyTheme(theme) {
     const t = theme === 'dark' ? 'dark' : 'light';
     window.AppState.settings.theme = t;
-    localStorage.setItem('pdfstudio_theme', t);
+    try { localStorage.setItem('pdfstudio_theme', t); } catch (_) {}
     document.documentElement.setAttribute('data-theme', t);
     const icon = document.getElementById('themeIcon');
     if (icon) {
@@ -544,8 +544,9 @@
           const ctxStr = docText
             ? `\n\nDocument ("${docLabel}") content:\n${docText.slice(0, 14000)}`
             : '\n\nNo PDF loaded yet.';
+          const geminiModel = window.AppState.settings.geminiModel || 'gemini-2.5-flash';
           const res = await fetch(
-            `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=${encodeURIComponent(window.AppState.settings.geminiKey)}`,
+            `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(geminiModel)}:generateContent?key=${encodeURIComponent(window.AppState.settings.geminiKey)}`,
             {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
@@ -565,6 +566,15 @@
               statusMsg.textContent = reply.trim();
               return;
             }
+          } else {
+            let errMsg = `HTTP ${res.status}`;
+            try {
+              const errJson = await res.json();
+              if (errJson?.error?.message) errMsg = `HTTP ${res.status}: ${errJson.error.message}`;
+            } catch (_) {}
+            window.UI.toast(`Gemini API error: ${errMsg}`, 'error', 5000);
+            statusMsg.textContent = `Gemini API error (${errMsg}).\n\nOffline fallback:\n${generateLocalAiResponse(q, docText, aiFiles)}`;
+            return;
           }
         }
 
@@ -751,7 +761,7 @@
       exportSel.value = String(window.AppState.settings.exportScale);
       exportSel.addEventListener('change', () => {
         window.AppState.settings.exportScale = parseFloat(exportSel.value) || 2;
-        localStorage.setItem('pdfstudio_export_scale', String(window.AppState.settings.exportScale));
+        try { localStorage.setItem('pdfstudio_export_scale', String(window.AppState.settings.exportScale)); } catch (_) {}
         window.UI.toast('Export quality updated', 'success', 1800);
       });
     }
@@ -761,7 +771,7 @@
       showBoxesChk.checked = window.AppState.settings.showTextBoxes;
       showBoxesChk.addEventListener('change', () => {
         window.AppState.settings.showTextBoxes = showBoxesChk.checked;
-        localStorage.setItem('pdfstudio_show_boxes', String(showBoxesChk.checked));
+        try { localStorage.setItem('pdfstudio_show_boxes', String(showBoxesChk.checked)); } catch (_) {}
         document.getElementById('textScanLayer')?.classList.toggle('hide-text-boxes', !showBoxesChk.checked);
       });
     }
@@ -771,17 +781,34 @@
     document.getElementById('btnSaveApiKey')?.addEventListener('click', () => {
       const val = (keyInput?.value || '').trim();
       window.AppState.settings.geminiKey = val;
-      localStorage.setItem('pdfstudio_gemini_key', val);
+      try { localStorage.setItem('pdfstudio_gemini_key', val); } catch (_) {}
       window.refreshAiModeLabel?.();
       window.UI.toast(val ? 'API key saved locally in browser' : 'Switched to Offline Action Agent mode', 'success');
     });
 
+    const modelSel = document.getElementById('settingGeminiModel');
+    if (modelSel) {
+      modelSel.value = window.AppState.settings.geminiModel || 'gemini-2.5-flash';
+      modelSel.addEventListener('change', () => {
+        window.AppState.settings.geminiModel = modelSel.value || 'gemini-2.5-flash';
+        try { localStorage.setItem('pdfstudio_gemini_model', window.AppState.settings.geminiModel); } catch (_) {}
+        window.UI.toast(`Gemini model set to ${window.AppState.settings.geminiModel}`, 'success', 1800);
+      });
+    }
+
     document.getElementById('btnClearAllStorage')?.addEventListener('click', async () => {
       await window.LocalVault.clearAll();
-      localStorage.removeItem('pdfstudio_signatures');
+      try { localStorage.removeItem('pdfstudio_signatures'); } catch (_) {}
       window.AppHome.refreshLibraries();
       updateStorageStats();
       window.UI.toast('Cleared all locally saved PDFs and signatures', 'info');
+    });
+
+    window.addEventListener('beforeunload', (e) => {
+      if (window.AppState.dirty) {
+        e.preventDefault();
+        e.returnValue = '';
+      }
     });
 
     if (window.innerWidth <= 900) {

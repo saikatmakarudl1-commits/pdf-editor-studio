@@ -103,8 +103,33 @@
         window.EditorCore?.applyPropChangeToSelection({ fontSize: size });
       });
 
-      document.getElementById('propColor')?.addEventListener('input', (e) => {
-        window.EditorCore?.applyPropChangeToSelection({ color: e.target.value });
+      const colorInput = document.getElementById('propColor');
+      let colorHistoryTimer = null;
+      let colorHistoryPending = false;
+      const commitColorHistory = () => {
+        clearTimeout(colorHistoryTimer);
+        colorHistoryTimer = null;
+        if (colorHistoryPending) {
+          colorHistoryPending = false;
+          window.HistoryManager.push();
+        }
+      };
+      colorInput?.addEventListener('input', (e) => {
+        colorHistoryPending = true;
+        window.EditorCore?.applyPropChangeToSelection(
+          { color: e.target.value },
+          { skipHistory: true, previewOnly: true }
+        );
+        clearTimeout(colorHistoryTimer);
+        colorHistoryTimer = setTimeout(commitColorHistory, 300);
+      });
+      colorInput?.addEventListener('change', (e) => {
+        window.EditorCore?.applyPropChangeToSelection(
+          { color: e.target.value },
+          { skipHistory: true, previewOnly: false }
+        );
+        colorHistoryPending = true;
+        commitColorHistory();
       });
 
       document.getElementById('propBold')?.addEventListener('click', (e) => {
@@ -459,10 +484,11 @@
       const ratio = dims.width > 0 ? dims.height / dims.width : 0.45;
       const width = Math.min(maxW, dims.width || maxW);
       const height = Math.max(24, width * ratio);
+      const assetId = window.AssetStore.put(dataUrl);
 
       this.addObjectToCurrentPage({
         type,
-        dataUrl,
+        assetId,
         x: Math.max(20, (vp.width - width) / 2),
         y: Math.max(20, (vp.height - height) / 2),
         width,
@@ -658,7 +684,18 @@
           <div class="context-card">
             <h4>High-Accuracy PDF Translator</h4>
             <p style="margin:0 0 10px;color:var(--text-secondary);font-size:12px;">Translates 100% of text blocks cleanly in fast batches while keeping layout, colors, and fonts intact.</p>
-            <label class="field-label">Target Language</label>
+            <label class="field-label" for="translateSourceLang">Source Language</label>
+            <select id="translateSourceLang" class="prop-select" style="width:100%;margin:5px 0 10px;">
+              <option value="auto" selected>Auto-Detect</option>
+              <option value="en">English</option>
+              <option value="hi">Hindi (हिन्दी)</option>
+              <option value="bn">Bengali (বাংলা)</option>
+              <option value="es">Spanish (Español)</option>
+              <option value="fr">French (Français)</option>
+              <option value="de">German (Deutsch)</option>
+              <option value="ar">Arabic (العربية)</option>
+            </select>
+            <label class="field-label" for="translateTargetLang">Target Language</label>
             <select id="translateTargetLang" class="prop-select" style="width:100%;margin:5px 0 10px;">
               <option value="hi">Hindi (हिन्दी)</option>
               <option value="bn">Bengali (বাংলা)</option>
@@ -678,7 +715,7 @@
               <option value="ru">Russian (Русский)</option>
               <option value="it">Italian (Italiano)</option>
             </select>
-            <label class="field-label">Scope</label>
+            <label class="field-label" for="translateScope">Scope</label>
             <select id="translateScope" class="prop-select" style="width:100%;margin:5px 0 12px;">
               <option value="page">Current Page (Page ${window.AppState.currentPage})</option>
               <option value="all">Entire Document (All ${window.AppState.numPages} Pages)</option>
@@ -692,6 +729,7 @@
       ctx.querySelector('#btnRunPageTranslate')?.addEventListener('click', async () => {
         if (!navigator.onLine) return window.UI.toast('Translation requires an internet connection.', 'error', 4000);
 
+        const sourceLang = ctx.querySelector('#translateSourceLang')?.value || 'auto';
         const targetLang = ctx.querySelector('#translateTargetLang').value;
         const scope = ctx.querySelector('#translateScope').value;
         const origPage = window.AppState.currentPage;
@@ -709,12 +747,12 @@
               await window.EditorCore.renderPage(pNum);
             }
             const blocks = (window.AppState.scannedTextByPage[pNum] || []).filter(
-              (b) => !b.deleted && b.text && b.text.trim() && /[a-zA-Z\u00C0-\u024F\u0900-\u09FF]/.test(b.text)
+              (b) => !b.deleted && b.text && b.text.trim() && /[a-zA-Z\u00C0-\u024F\u0600-\u06FF\u0900-\u09FF\u4E00-\u9FFF]/.test(b.text)
             );
             if (!blocks.length) continue;
 
             window.UI.showLoader(`Translating Page ${pNum} (${blocks.length} blocks)...`);
-            const translatedTexts = await this.translateBatchSmart(blocks.map((b) => b.text), targetLang);
+            const translatedTexts = await this.translateBatchSmart(blocks.map((b) => b.text), targetLang, sourceLang);
 
             blocks.forEach((b, idx) => {
               const nextText = translatedTexts[idx];
@@ -743,40 +781,61 @@
       });
     },
 
-    async translateBatchSmart(strings, targetLang) {
+    inferFallbackSourceLang(text, targetLang) {
+      const sample = String(text || '');
+      if (/[\u0900-\u097F]/.test(sample)) return 'hi';
+      if (/[\u0980-\u09FF]/.test(sample)) return 'bn';
+      if (/[\u0600-\u06FF]/.test(sample)) return 'ar';
+      if (/[\u0400-\u04FF]/.test(sample)) return 'ru';
+      if (/[\u4E00-\u9FFF]/.test(sample)) return 'zh';
+      if (/[\u3040-\u30FF]/.test(sample)) return 'ja';
+      if (/[\uAC00-\uD7AF]/.test(sample)) return 'ko';
+      return (targetLang || '').split('-')[0] === 'en' ? 'es' : 'en';
+    },
+
+    async translateBatchSmart(strings, targetLang, sourceLang = 'auto') {
       const results = new Array(strings.length).fill(null);
       const geminiKey = window.AppState.settings.geminiKey;
+      const geminiModel = window.AppState.settings.geminiModel || 'gemini-2.5-flash';
+      const srcLabel = sourceLang && sourceLang !== 'auto' ? `from language "${sourceLang}" ` : '';
 
       if (geminiKey) {
         const chunkSize = 55;
         for (let start = 0; start < strings.length; start += chunkSize) {
           const slice = strings.slice(start, start + chunkSize);
           const res = await fetch(
-            `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=${encodeURIComponent(geminiKey)}`,
+            `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(geminiModel)}:generateContent?key=${encodeURIComponent(geminiKey)}`,
             {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({
                 contents: [{
                   parts: [{
-                    text: `Translate every string in this JSON array into language code "${targetLang}". Keep codes, flight numbers, PNRs, emails, and numbers accurate. Return ONLY a valid JSON array of the exact same length (${slice.length}):\n${JSON.stringify(slice)}`
+                    text: `Translate every string in this JSON array ${srcLabel}into language code "${targetLang}". Keep codes, flight numbers, PNRs, emails, and numbers accurate. Return ONLY a valid JSON array of the exact same length (${slice.length}):\n${JSON.stringify(slice)}`
                   }]
                 }]
               })
             }
           );
-          if (res.ok) {
-            const json = await res.json();
-            const raw = json?.candidates?.[0]?.content?.parts?.[0]?.text || '';
-            const match = raw.match(/\[[\s\S]*\]/);
-            if (match) {
-              try {
-                const parsed = JSON.parse(match[0]);
-                if (Array.isArray(parsed)) {
-                  parsed.forEach((val, idx) => { if (typeof val === 'string') results[start + idx] = val; });
-                }
-              } catch (_) {}
-            }
+          if (!res.ok) {
+            let errMsg = `HTTP ${res.status}`;
+            try {
+              const errJson = await res.json();
+              if (errJson?.error?.message) errMsg = `HTTP ${res.status}: ${errJson.error.message}`;
+            } catch (_) {}
+            window.UI.toast(`Gemini translation failed (${errMsg}); using fallback translator.`, 'error', 4500);
+            break;
+          }
+          const json = await res.json();
+          const raw = json?.candidates?.[0]?.content?.parts?.[0]?.text || '';
+          const match = raw.match(/\[[\s\S]*\]/);
+          if (match) {
+            try {
+              const parsed = JSON.parse(match[0]);
+              if (Array.isArray(parsed)) {
+                parsed.forEach((val, idx) => { if (typeof val === 'string') results[start + idx] = val; });
+              }
+            } catch (_) {}
           }
         }
       }
@@ -799,11 +858,14 @@
         }
         if (currBatch.length) batches.push(currBatch);
 
+        const gtxSource = sourceLang || 'auto';
+        const targetShort = (targetLang || 'en').split('-')[0];
+
         for (const batch of batches) {
           const joined = batch.map((b) => b.text).join('\n');
           let translatedJoined = null;
           try {
-            const url = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=${encodeURIComponent(targetLang)}&dt=t&q=${encodeURIComponent(joined)}`;
+            const url = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=${encodeURIComponent(gtxSource)}&tl=${encodeURIComponent(targetLang)}&dt=t&q=${encodeURIComponent(joined)}`;
             const resp = await fetch(url);
             if (resp.ok) {
               const data = await resp.json();
@@ -821,7 +883,7 @@
 
           for (const item of batch) {
             try {
-              const url = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=${encodeURIComponent(targetLang)}&dt=t&q=${encodeURIComponent(item.text)}`;
+              const url = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=${encodeURIComponent(gtxSource)}&tl=${encodeURIComponent(targetLang)}&dt=t&q=${encodeURIComponent(item.text)}`;
               const r = await fetch(url);
               if (r.ok) {
                 const d = await r.json();
@@ -831,11 +893,22 @@
             } catch (_) {}
 
             try {
-              const r2 = await fetch(
-                `https://api.mymemory.translated.net/get?q=${encodeURIComponent(item.text.slice(0, 450))}&langpair=en|${encodeURIComponent(targetLang.split('-')[0])}`
-              );
-              const d2 = await r2.json();
-              results[item.idx] = d2?.responseData?.translatedText || item.text;
+              const myMemSource = sourceLang && sourceLang !== 'auto'
+                ? sourceLang.split('-')[0]
+                : this.inferFallbackSourceLang(item.text, targetLang);
+              if (myMemSource !== targetShort) {
+                const r2 = await fetch(
+                  `https://api.mymemory.translated.net/get?q=${encodeURIComponent(item.text.slice(0, 450))}&langpair=${encodeURIComponent(myMemSource)}|${encodeURIComponent(targetShort)}`
+                );
+                if (r2.ok) {
+                  const d2 = await r2.json();
+                  if (d2?.responseStatus === 200 && d2?.responseData?.translatedText) {
+                    results[item.idx] = d2.responseData.translatedText;
+                    continue;
+                  }
+                }
+              }
+              results[item.idx] = item.text;
             } catch (_) {
               results[item.idx] = item.text;
             }
@@ -850,6 +923,7 @@
     openOrganizeSidePanel() {
       const p = window.AppState.currentPage;
       const total = window.AppState.numPages;
+      const structCount = window.AppState.structuralUndoStack?.length || 0;
 
       const ctx = this.openContextPanel(
         'Organize Pages',
@@ -864,6 +938,7 @@
               <button class="btn-outline btn-sm" id="orgDuplicate">Duplicate</button>
               <button class="btn-outline btn-sm" id="orgDelete" ${total <= 1 ? 'disabled' : ''} style="color:var(--accent);">Delete Page</button>
             </div>
+            ${structCount > 0 ? `<button class="btn-outline btn-sm" id="orgUndoStructure" style="width:100%;margin-top:8px;">↶ Undo Page Change (${structCount})</button>` : ''}
           </div>
 
           <div class="context-card">
@@ -884,6 +959,7 @@
       ctx.querySelector('#orgMoveDown')?.addEventListener('click', () => this.modifyPdfStructure('move', 1));
       ctx.querySelector('#orgDuplicate')?.addEventListener('click', () => this.modifyPdfStructure('duplicate'));
       ctx.querySelector('#orgDelete')?.addEventListener('click', () => this.modifyPdfStructure('delete'));
+      ctx.querySelector('#orgUndoStructure')?.addEventListener('click', () => this.undoPdfStructure());
       ctx.querySelector('#orgAddBlank')?.addEventListener('click', () => this.modifyPdfStructure('add-blank'));
       ctx.querySelector('#orgStartCrop')?.addEventListener('click', () => this.startCropMode());
 
@@ -900,12 +976,58 @@
       });
     },
 
+    pushStructuralUndoSnapshot(actionLabel) {
+      if (!window.AppState.pdfBytes) return;
+      const stack = window.AppState.structuralUndoStack || (window.AppState.structuralUndoStack = []);
+      stack.push({
+        bytes: new Uint8Array(window.AppState.pdfBytes),
+        currentPage: window.AppState.currentPage,
+        docId: window.AppState.docId,
+        fileName: window.AppState.fileName,
+        snapshot: window.HistoryManager.captureSnapshot(),
+        actionLabel
+      });
+      const maxLen = window.AppState.maxStructuralHistory || 5;
+      while (stack.length > maxLen) stack.shift();
+      window.HistoryManager.syncButtons();
+    },
+
+    async undoPdfStructure() {
+      const stack = window.AppState.structuralUndoStack || [];
+      if (!stack.length) return window.UI.toast('No page structure changes to undo.', 'info');
+      const entry = stack.pop();
+      await window.EditorCore.loadPdfBytes(entry.bytes, entry.fileName, entry.docId, true, {
+        preserveStructuralStack: true,
+        preserveAssets: true,
+        restoreSnapshot: entry.snapshot,
+        restorePage: entry.currentPage
+      });
+      if (window.AppState.activeSide === 'organize') {
+        this.openOrganizeSidePanel();
+      }
+      window.HistoryManager.syncButtons();
+      window.UI.toast(`Undid page ${entry.actionLabel || 'change'}`, 'info', 2000);
+    },
+
     async modifyPdfStructure(action, payload) {
+      if (action === 'delete') {
+        if (window.AppState.numPages <= 1) {
+          return window.UI.toast('Cannot delete the last page.', 'error');
+        }
+        const ok = window.confirm(
+          `Delete Page ${window.AppState.currentPage} of ${window.AppState.numPages}? You can undo this page change afterward.`
+        );
+        if (!ok) return;
+      }
+
       window.UI.showLoader('Updating PDF pages...');
       try {
+        const prevPage = window.AppState.currentPage;
+        const prevSnapshot = window.HistoryManager.captureSnapshot();
+        const prevBytes = new Uint8Array(window.AppState.pdfBytes);
         const currentBytes = await window.PdfExporter.exportEditedPdfBytes();
         const doc = await window.PDFLib.PDFDocument.load(currentBytes, { ignoreEncryption: true });
-        const idx = window.AppState.currentPage - 1;
+        const idx = prevPage - 1;
 
         if (action === 'rotate') {
           const page = doc.getPage(idx);
@@ -940,18 +1062,44 @@
           const indices = allPages ? doc.getPageIndices() : [idx];
           for (const pi of indices) {
             const pg = doc.getPage(pi);
-            const { width, height } = pg.getSize();
-            const cropX = rect.x * width;
-            const cropW = rect.w * width;
-            const cropH = rect.h * height;
-            const cropY = height - (rect.y + rect.h) * height;
-            pg.setCropBox(cropX, cropY, Math.max(36, cropW), Math.max(36, cropH));
-            pg.setMediaBox(cropX, cropY, Math.max(36, cropW), Math.max(36, cropH));
+            const cropBox = pg.getCropBox() || pg.getMediaBox();
+            const rotAngle = ((pg.getRotation()?.angle || 0) % 360 + 360) % 360;
+            const vpW = rotAngle === 90 || rotAngle === 270 ? cropBox.height : cropBox.width;
+            const vpH = rotAngle === 90 || rotAngle === 270 ? cropBox.width : cropBox.height;
+            const mapped = window.PdfExporter.viewportToPdfRect(
+              rect.x * vpW,
+              rect.y * vpH,
+              rect.w * vpW,
+              rect.h * vpH,
+              cropBox,
+              rotAngle
+            );
+            const cw = Math.max(36, mapped.width);
+            const ch = Math.max(36, mapped.height);
+            pg.setCropBox(mapped.x, mapped.y, cw, ch);
+            pg.setMediaBox(mapped.x, mapped.y, cw, ch);
           }
         }
 
+        const stack = window.AppState.structuralUndoStack || (window.AppState.structuralUndoStack = []);
+        stack.push({
+          bytes: prevBytes,
+          currentPage: prevPage,
+          docId: window.AppState.docId,
+          fileName: window.AppState.fileName,
+          snapshot: prevSnapshot,
+          actionLabel: action
+        });
+        const maxLen = window.AppState.maxStructuralHistory || 5;
+        while (stack.length > maxLen) stack.shift();
+
         const updatedBytes = await doc.save();
-        await window.EditorCore.loadPdfBytes(updatedBytes, window.AppState.fileName, window.AppState.docId, true);
+        await window.EditorCore.loadPdfBytes(updatedBytes, window.AppState.fileName, window.AppState.docId, true, {
+          preserveStructuralStack: true,
+          preserveAssets: true
+        });
+        window.AppState.dirty = true;
+        window.HistoryManager.syncButtons();
         this.openOrganizeSidePanel();
         window.UI.toast('Page layout updated', 'success');
       } catch (err) {
@@ -1047,8 +1195,56 @@
     },
 
     // ---- 5. E-SIGN PANEL & MODAL ----
+    loadSavedSignatures() {
+      try {
+        const parsed = JSON.parse(localStorage.getItem('pdfstudio_signatures') || '[]');
+        return Array.isArray(parsed) ? parsed.filter((x) => typeof x === 'string') : [];
+      } catch (err) {
+        console.warn('Signature storage read error:', err);
+        return [];
+      }
+    },
+
+    saveSavedSignatures(list) {
+      const trimmed = Array.isArray(list) ? list.slice(0, 6) : [];
+      while (trimmed.length >= 0) {
+        try {
+          localStorage.setItem('pdfstudio_signatures', JSON.stringify(trimmed));
+          return true;
+        } catch (err) {
+          const isQuota = err && (err.name === 'QuotaExceededError' || err.code === 22 || err.code === 1014);
+          if (isQuota && trimmed.length > 0) {
+            trimmed.pop();
+            continue;
+          }
+          console.warn('Signature storage write error:', err);
+          return false;
+        }
+      }
+      return false;
+    },
+
+    downscaleSignatureImage(dataUrl, maxWidth = 600) {
+      return new Promise((resolve) => {
+        const img = new Image();
+        img.onload = () => {
+          const natW = img.naturalWidth || maxWidth;
+          const natH = img.naturalHeight || 200;
+          const targetW = Math.min(maxWidth, natW);
+          const targetH = Math.max(1, Math.round(targetW * (natH / natW)));
+          const c = document.createElement('canvas');
+          c.width = targetW;
+          c.height = targetH;
+          c.getContext('2d').drawImage(img, 0, 0, targetW, targetH);
+          resolve(c.toDataURL('image/png'));
+        };
+        img.onerror = () => resolve(dataUrl);
+        img.src = dataUrl;
+      });
+    },
+
     openSignSidePanel() {
-      const savedSigs = JSON.parse(localStorage.getItem('pdfstudio_signatures') || '[]');
+      const savedSigs = this.loadSavedSignatures();
       const savedHtml = savedSigs.length
         ? savedSigs
             .map(
@@ -1080,7 +1276,7 @@
       ctx.querySelectorAll('[data-del-sig]').forEach((b) => {
         b.addEventListener('click', () => {
           savedSigs.splice(parseInt(b.dataset.delSig, 10), 1);
-          localStorage.setItem('pdfstudio_signatures', JSON.stringify(savedSigs));
+          this.saveSavedSignatures(savedSigs);
           this.openSignSidePanel();
         });
       });
@@ -1167,7 +1363,8 @@
         if (!file) return;
         const v = await window.Validator.validateFile(file, 'image');
         if (!v.valid) return window.UI.toast(v.error, 'error');
-        const url = await this.readFileAsDataUrl(file);
+        const rawUrl = await this.readFileAsDataUrl(file);
+        const url = await this.downscaleSignatureImage(rawUrl, 600);
         this.signState.uploadedDataUrl = url;
         document.getElementById('signUploadPreview').innerHTML = `<img src="${url}" alt="Uploaded signature"/>`;
       });
@@ -1190,10 +1387,10 @@
           sigUrl = this.signState.uploadedDataUrl;
         }
 
-        const saved = JSON.parse(localStorage.getItem('pdfstudio_signatures') || '[]');
+        const saved = this.loadSavedSignatures();
         if (!saved.includes(sigUrl)) {
           saved.unshift(sigUrl);
-          localStorage.setItem('pdfstudio_signatures', JSON.stringify(saved.slice(0, 6)));
+          this.saveSavedSignatures(saved);
         }
 
         const cb = this.signState.batchCallback;
@@ -1375,10 +1572,11 @@
         const v = await window.Validator.validateFile(file, 'image');
         if (!v.valid) return window.UI.toast(v.error, 'error');
         const dataUrl = await this.readFileAsDataUrl(file);
+        const assetId = window.AssetStore.put(dataUrl);
         window.AppState.watermarks.push({
           id: window.UI.uid('wm'),
           kind: 'image',
-          dataUrl,
+          assetId,
           opacity: parseFloat(ctx.querySelector('#secWmOpacity').value) || 0.22,
           scale: 0.45,
           rotation: -30
@@ -1438,6 +1636,8 @@
         } else if ((e.key === 'Delete' || e.key === 'Backspace') && !isEditingText && window.AppState.selectedObjId) {
           e.preventDefault();
           window.EditorCore?.deleteSelected();
+        } else if (e.key === 'Escape' && !isEditingText) {
+          window.EditorCore?.deselectAll();
         }
       });
     }

@@ -1,4 +1,4 @@
-const CACHE_NAME = 'pdf-editor-studio-v3.0.0';
+const CACHE_NAME = 'pdf-editor-studio-v3.1.0';
 const APP_SHELL = [
   '/',
   '/index.html',
@@ -41,7 +41,15 @@ const CDN_HOSTS = [
 self.addEventListener('install', (event) => {
   event.waitUntil(
     caches.open(CACHE_NAME).then(async (cache) => {
-      await cache.addAll(APP_SHELL);
+      await Promise.allSettled(
+        APP_SHELL.map((url) =>
+          fetch(url, { cache: 'reload' })
+            .then((res) => {
+              if (res && res.ok) return cache.put(url, res);
+            })
+            .catch(() => {})
+        )
+      );
       // Pre-warm all client-side PDF/Office engines so offline mode works immediately after WebAPK install
       await Promise.allSettled(
         CDN_PRECACHE.map((url) =>
@@ -87,7 +95,14 @@ self.addEventListener('fetch', (event) => {
           }
           return res;
         })
-        .catch(() => caches.match('/index.html', { ignoreSearch: true }))
+        .catch(async () => {
+          const cache = await caches.open(CACHE_NAME);
+          return (
+            (await cache.match(req, { ignoreSearch: true })) ||
+            (await cache.match('/index.html', { ignoreSearch: true })) ||
+            (await cache.match('/', { ignoreSearch: true }))
+          );
+        })
     );
     return;
   }
@@ -103,7 +118,17 @@ self.addEventListener('fetch', (event) => {
           }
           return res;
         })
-        .catch(() => caches.match(req, { ignoreSearch: true }))
+        .catch(async () => {
+          const cached = await caches.match(req, { ignoreSearch: true });
+          if (cached) return cached;
+          if (url.pathname === '/' || url.pathname === '/index.html') {
+            return (
+              (await caches.match('/index.html', { ignoreSearch: true })) ||
+              caches.match('/', { ignoreSearch: true })
+            );
+          }
+          return Response.error();
+        })
     );
     return;
   }
@@ -121,7 +146,7 @@ self.addEventListener('fetch', (event) => {
             }
             return res;
           })
-          .catch(() => cached);
+          .catch(() => cached || Response.error());
       })
     );
   }

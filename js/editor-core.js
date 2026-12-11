@@ -10,11 +10,19 @@
     renderTask: null,
     pageRenderId: 0,
     thumbObserver: null,
+    thumbRenderTasks: new Set(),
+    thumbSessionId: 0,
     blankInputTimer: null,
     savedSelection: null, // Preserves highlighted substring across mobile/desktop toolbar taps
     selectionListenerBound: false,
+    stageInteractionBound: false,
+    pinchState: null,
+    pinchRenderTimer: null,
+    pinchBaseZoom: null,
+    recentPinchEndAt: 0,
 
     ensureSelectionTracker() {
+      this.ensureStageInteractions();
       if (this.selectionListenerBound) return;
       this.selectionListenerBound = true;
 
@@ -64,8 +72,117 @@
       });
     },
 
+    deselectAll() {
+      const hadSelection = Boolean(window.AppState.selectedObjId || window.AppState.selectedTextBlockId);
+      window.AppState.selectedObjId = null;
+      window.AppState.selectedTextBlockId = null;
+      this.savedSelection = null;
+      document.querySelectorAll('.pdf-obj.selected').forEach((n) => n.classList.remove('selected'));
+      document.querySelectorAll('.pdf-text-block.editing').forEach((n) => n.classList.remove('editing'));
+      const activeEl = document.activeElement;
+      if (activeEl && activeEl.closest?.('.pdf-text-editable, .pdf-obj-editable, .blank-doc-sheet')) {
+        activeEl.blur();
+      }
+      document.getElementById('btnDeleteSelected')?.classList.add('hidden');
+      return hadSelection;
+    },
+
+    ensureStageInteractions() {
+      if (this.stageInteractionBound) return;
+      const stage = document.getElementById('editorStage');
+      if (!stage) return;
+      this.stageInteractionBound = true;
+
+      stage.addEventListener('pointerdown', (e) => {
+        if (Date.now() - this.recentPinchEndAt < 250) return;
+        if (this.pinchState?.active) return;
+        if (e.target.closest('.pdf-obj, .pdf-text-block, .blank-doc-sheet, .crop-overlay, #drawPreviewCanvas.active')) {
+          return;
+        }
+        this.deselectAll();
+      });
+
+      const getTouchDist = (t1, t2) => Math.hypot(t1.clientX - t2.clientX, t1.clientY - t2.clientY);
+
+      stage.addEventListener('touchstart', (e) => {
+        if (!window.AppState.pdfJsDoc || e.touches.length !== 2) return;
+        const dist = getTouchDist(e.touches[0], e.touches[1]);
+        if (dist < 10) return;
+        clearTimeout(this.pinchRenderTimer);
+        this.pinchRenderTimer = null;
+        if (this.pinchBaseZoom === null) {
+          this.pinchBaseZoom = window.AppState.zoom;
+        }
+        this.pinchState = {
+          active: true,
+          startDist: dist,
+          startZoom: window.AppState.zoom,
+          targetZoom: window.AppState.zoom
+        };
+      }, { passive: true });
+
+      stage.addEventListener('touchmove', (e) => {
+        if (!this.pinchState?.active || e.touches.length !== 2) return;
+        e.preventDefault();
+        const dist = getTouchDist(e.touches[0], e.touches[1]);
+        const ratio = dist / this.pinchState.startDist;
+        const targetZoom = Math.min(3.0, Math.max(0.4, Math.round(this.pinchState.startZoom * ratio * 100) / 100));
+        this.pinchState.targetZoom = targetZoom;
+
+        const baseZoom = this.pinchBaseZoom || this.pinchState.startZoom;
+        const cssScale = targetZoom / baseZoom;
+        const wrapper = document.getElementById('pdfPageWrapper');
+        if (wrapper) {
+          wrapper.style.willChange = 'transform';
+          wrapper.style.transform = `scale(${cssScale})`;
+        }
+        const zoomLbl = document.getElementById('zoomLabel');
+        if (zoomLbl) zoomLbl.textContent = `${Math.round(targetZoom * 100)}%`;
+      }, { passive: false });
+
+      const finishPinch = (e) => {
+        if (!this.pinchState?.active || (e.touches && e.touches.length >= 2)) return;
+        const finalZoom = this.pinchState.targetZoom ?? this.pinchState.startZoom;
+        this.pinchState.active = false;
+        this.recentPinchEndAt = Date.now();
+        window.AppState.zoom = finalZoom;
+        this.updateZoomLabel();
+
+        clearTimeout(this.pinchRenderTimer);
+        this.pinchRenderTimer = setTimeout(async () => {
+          this.pinchRenderTimer = null;
+          this.pinchBaseZoom = null;
+          const wrapper = document.getElementById('pdfPageWrapper');
+          if (wrapper) {
+            wrapper.style.transform = '';
+            wrapper.style.willChange = '';
+          }
+          if (window.AppState.pdfJsDoc) {
+            await this.renderPage(window.AppState.currentPage);
+          }
+        }, 140);
+      };
+
+      stage.addEventListener('touchend', finishPinch, { passive: true });
+      stage.addEventListener('touchcancel', finishPinch, { passive: true });
+    },
+
+    cancelPendingThumbnails() {
+      this.thumbSessionId++;
+      if (this.thumbObserver) {
+        this.thumbObserver.disconnect();
+        this.thumbObserver = null;
+      }
+      if (this.thumbRenderTasks) {
+        for (const task of this.thumbRenderTasks) {
+          try { task.cancel(); } catch (_) {}
+        }
+        this.thumbRenderTasks.clear();
+      }
+    },
+
     // ==================== LOAD PDF INTO EDITOR ====================
-    async loadPdfBytes(bytes, fileName = 'Document.pdf', existingDocId = null, resetEdits = true) {
+    async loadPdfBytes(bytes, fileName = 'Document.pdf', existingDocId = null, resetEdits = true, options = {}) {
       if (!window.pdfjsLib) {
         window.UI.toast('PDF engine is still loading. Please try again in a second.', 'error');
         return;
@@ -74,6 +191,17 @@
       this.ensureSelectionTracker();
       window.UI.showLoader('Scanning PDF fonts, exact colors & layout...');
       try {
+        this.cancelPendingThumbnails();
+        if (this.renderTask) {
+          try { this.renderTask.cancel(); } catch (_) {}
+          this.renderTask = null;
+        }
+        const prevDoc = window.AppState.pdfJsDoc;
+        if (prevDoc && typeof prevDoc.destroy === 'function') {
+          window.AppState.pdfJsDoc = null;
+          try { await prevDoc.destroy(); } catch (e) { console.warn('Previous PDF.js destroy:', e); }
+        }
+
         const safeBytes = bytes instanceof Uint8Array ? new Uint8Array(bytes) : new Uint8Array(bytes);
         const loadingTask = window.pdfjsLib.getDocument({
           data: safeBytes.slice(0),
@@ -98,8 +226,21 @@
           window.AppState.selectedObjId = null;
           window.AppState.selectedTextBlockId = null;
           window.AppState.dirty = false;
+          this.savedSelection = null;
+          if (!options.preserveStructuralStack) {
+            window.AppState.structuralUndoStack = [];
+          }
+          if (!options.preserveAssets) {
+            window.AssetStore?.clear();
+          }
         } else {
           window.AppState.currentPage = Math.min(window.AppState.currentPage, pdfJsDoc.numPages);
+        }
+
+        if (options.restoreSnapshot) {
+          window.HistoryManager.applySnapshot(options.restoreSnapshot, true);
+          window.AppState.currentPage = Math.min(Math.max(1, options.restorePage || 1), pdfJsDoc.numPages);
+          window.AppState.dirty = true;
         }
 
         document.getElementById('studioHeader')?.classList.add('has-doc');
@@ -107,6 +248,7 @@
         document.getElementById('editorWorkspace')?.classList.remove('hidden');
         document.getElementById('headerDocBar')?.classList.remove('hidden');
         document.getElementById('editorQuickActions')?.classList.remove('hidden');
+        document.getElementById('btnDeleteSelected')?.classList.add('hidden');
 
         const docInput = document.getElementById('docNameInput');
         if (docInput) docInput.value = window.AppState.fileName;
@@ -127,7 +269,12 @@
         await this.renderPage(window.AppState.currentPage);
         this.renderThumbnails();
 
-        if (resetEdits) window.HistoryManager.reset();
+        if (resetEdits) {
+          window.HistoryManager.reset();
+          if (options.restoreSnapshot) {
+            window.AppState.dirty = true;
+          }
+        }
 
         window.LocalVault.saveDoc({
           id: window.AppState.docId,
@@ -218,6 +365,9 @@
       const canvas = document.getElementById('pdfRenderCanvas');
       const previewCanvas = document.getElementById('drawPreviewCanvas');
 
+      this.pinchBaseZoom = null;
+      wrapper.style.transform = '';
+      wrapper.style.willChange = '';
       wrapper.style.width = `${viewport.width}px`;
       wrapper.style.height = `${viewport.height}px`;
 
@@ -658,6 +808,38 @@
       return `${embeddedPrefix}'Roboto', 'Inter', Helvetica, Arial, sans-serif`;
     },
 
+    rescaleInlineFonts(container, zoom) {
+      if (!container) return;
+      container.querySelectorAll('[data-pdf-font-size]').forEach((el) => {
+        const pt = parseFloat(el.dataset.pdfFontSize);
+        if (Number.isFinite(pt) && pt > 0) {
+          el.style.fontSize = `${pt * zoom}px`;
+        }
+      });
+    },
+
+    attachPasteSanitizer(el) {
+      if (!el) return;
+      el.addEventListener('paste', (e) => {
+        e.preventDefault();
+        const rawText = (e.clipboardData || window.clipboardData)?.getData('text/plain') || '';
+        const cleanText = rawText.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+        if (!cleanText) return;
+        const sel = window.getSelection();
+        if (!sel || sel.rangeCount === 0) return;
+        const range = sel.getRangeAt(0);
+        if (!el.contains(range.commonAncestorContainer)) return;
+        range.deleteContents();
+        const textNode = document.createTextNode(cleanText);
+        range.insertNode(textNode);
+        range.setStartAfter(textNode);
+        range.collapse(true);
+        sel.removeAllRanges();
+        sel.addRange(range);
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+    },
+
     // ==================== WORD-STYLE DIRECT BLANK PAGE EDITOR ====================
     isBlankEditablePage(pageNum) {
       const blocks = window.AppState.scannedTextByPage[pageNum] || [];
@@ -668,6 +850,7 @@
       const layer = document.getElementById('blankDocLayer');
       if (!layer) return;
 
+      this.savedSelection = null;
       const isBlank = this.isBlankEditablePage(pageNum);
       layer.classList.toggle('hidden', !isBlank);
       if (!isBlank) {
@@ -689,6 +872,7 @@
 
       const docData = window.AppState.docCanvasByPage[pageNum];
       const zoom = window.AppState.zoom;
+      docData.html = window.UI.sanitizeRichHtml(docData.html || '');
 
       layer.innerHTML = '';
       const sheet = document.createElement('div');
@@ -703,7 +887,9 @@
       sheet.style.textAlign = docData.align || 'left';
       sheet.style.fontWeight = docData.bold ? '700' : '400';
       sheet.style.fontStyle = docData.italic ? 'italic' : 'normal';
-      sheet.innerHTML = docData.html || '';
+      sheet.innerHTML = docData.html;
+      this.rescaleInlineFonts(sheet, zoom);
+      this.attachPasteSanitizer(sheet);
 
       sheet.addEventListener('focus', () => {
         window.AppState.selectedObjId = null;
@@ -712,13 +898,14 @@
       });
 
       sheet.addEventListener('input', () => {
-        docData.html = sheet.innerHTML;
+        docData.html = window.UI.sanitizeRichHtml(sheet.innerHTML);
         clearTimeout(this.blankInputTimer);
         this.blankInputTimer = setTimeout(() => window.HistoryManager.push(), 450);
       });
 
       sheet.addEventListener('blur', () => {
-        docData.html = sheet.innerHTML;
+        clearTimeout(this.blankInputTimer);
+        docData.html = window.UI.sanitizeRichHtml(sheet.innerHTML);
         window.HistoryManager.push();
       });
 
@@ -729,6 +916,7 @@
     renderTextScanLayer(pageNum) {
       const layer = document.getElementById('textScanLayer');
       if (!layer) return;
+      this.savedSelection = null;
       layer.innerHTML = '';
 
       layer.classList.toggle('hide-text-boxes', !window.AppState.settings.showTextBoxes);
@@ -793,7 +981,11 @@
         span.className = 'pdf-text-editable';
         span.contentEditable = 'true';
         span.spellcheck = true;
-        span.innerHTML = b.html !== undefined ? b.html : window.UI.escapeHtml(b.text);
+        span.innerHTML = b.html !== undefined
+          ? window.UI.sanitizeRichHtml(b.html)
+          : window.UI.escapeHtml(b.text);
+        this.rescaleInlineFonts(span, zoom);
+        this.attachPasteSanitizer(span);
 
         el.appendChild(handle);
         el.appendChild(span);
@@ -828,7 +1020,7 @@
         });
 
         span.addEventListener('input', () => {
-          b.html = span.innerHTML;
+          b.html = window.UI.sanitizeRichHtml(span.innerHTML);
           b.text = span.textContent;
           b.edited = true;
           el.classList.add('edited');
@@ -842,7 +1034,7 @@
             patch.style.display = 'none';
             el.style.color = 'transparent';
           } else {
-            b.html = span.innerHTML;
+            b.html = window.UI.sanitizeRichHtml(span.innerHTML);
             b.text = span.textContent;
             b.width = Math.max(b.width, span.offsetWidth / zoom);
             window.HistoryManager.push();
@@ -901,6 +1093,7 @@
     renderObjectsLayer(pageNum) {
       const layer = document.getElementById('objectsLayer');
       if (!layer) return;
+      this.savedSelection = null;
       layer.innerHTML = '';
 
       const zoom = window.AppState.zoom;
@@ -919,9 +1112,10 @@
         wmEl.style.overflow = 'hidden';
         wmEl.style.opacity = wm.opacity ?? 0.22;
 
-        if (wm.kind === 'image' && wm.dataUrl) {
+        const wmSrc = wm.kind === 'image' ? window.AssetStore?.resolve(wm) : null;
+        if (wm.kind === 'image' && wmSrc) {
           const img = document.createElement('img');
-          img.src = wm.dataUrl;
+          img.src = wmSrc;
           img.style.maxWidth = `${(wm.scale || 0.5) * 100}%`;
           img.style.transform = `rotate(${wm.rotation || -35}deg)`;
           wmEl.appendChild(img);
@@ -963,7 +1157,11 @@
           const editable = document.createElement('div');
           editable.className = 'pdf-obj-editable';
           editable.contentEditable = 'true';
-          editable.innerHTML = obj.html !== undefined ? obj.html : window.UI.escapeHtml(obj.text || 'New Text');
+          editable.innerHTML = obj.html !== undefined
+            ? window.UI.sanitizeRichHtml(obj.html)
+            : window.UI.escapeHtml(obj.text || 'New Text');
+          this.rescaleInlineFonts(editable, zoom);
+          this.attachPasteSanitizer(editable);
           editable.style.outline = 'none';
           editable.style.whiteSpace = 'pre-wrap';
           editable.style.userSelect = 'text';
@@ -972,11 +1170,11 @@
             if (window.AppState.selectedObjId === obj.id) e.stopPropagation();
           });
           editable.addEventListener('input', () => {
-            obj.html = editable.innerHTML;
+            obj.html = window.UI.sanitizeRichHtml(editable.innerHTML);
             obj.text = editable.textContent;
           });
           editable.addEventListener('blur', () => {
-            obj.html = editable.innerHTML;
+            obj.html = window.UI.sanitizeRichHtml(editable.innerHTML);
             obj.text = editable.textContent;
             obj.height = Math.max(20, editable.offsetHeight / zoom);
             window.HistoryManager.push();
@@ -1015,17 +1213,23 @@
           el.textContent = obj.text || 'APPROVED';
         } else if (obj.type === 'image' || obj.type === 'signature') {
           const img = document.createElement('img');
-          img.src = obj.dataUrl;
+          img.src = window.AssetStore?.resolve(obj) || '';
           img.draggable = false;
           img.style.width = '100%';
           img.style.height = '100%';
           img.style.objectFit = 'contain';
           img.style.display = 'block';
           el.appendChild(img);
-        } else if (obj.type === 'shape') {
-          el.innerHTML = this.buildShapeSvg(obj, zoom);
-        } else if (obj.type === 'drawing') {
-          el.innerHTML = this.buildDrawingSvg(obj, zoom);
+        } else if (obj.type === 'shape' || obj.type === 'drawing') {
+          const svgWrap = document.createElement('div');
+          svgWrap.className = 'obj-svg-content';
+          svgWrap.style.width = '100%';
+          svgWrap.style.height = '100%';
+          svgWrap.style.pointerEvents = 'none';
+          svgWrap.innerHTML = obj.type === 'shape'
+            ? this.buildShapeSvg(obj, zoom)
+            : this.buildDrawingSvg(obj, zoom);
+          el.appendChild(svgWrap);
         } else if (obj.type === 'field') {
           el.style.background = 'rgba(37, 99, 235, 0.12)';
           el.style.border = '1.5px solid #2563EB';
@@ -1101,7 +1305,7 @@
 
     attachObjectInteraction(el, resizeHandle, obj, pageNum) {
       let mode = null;
-      let startX = 0, startY = 0, initX = 0, initY = 0, initW = 0, initH = 0;
+      let startX = 0, startY = 0, initX = 0, initY = 0, initW = 0, initH = 0, initPoints = null;
 
       el.addEventListener('pointerdown', (e) => {
         if (window.AppState.activeTool === 'eraser') {
@@ -1126,6 +1330,7 @@
         initY = obj.y;
         initW = obj.width;
         initH = obj.height;
+        initPoints = obj.points ? obj.points.map((p) => ({ x: p.x, y: p.y })) : null;
       });
 
       el.addEventListener('pointermove', (e) => {
@@ -1135,33 +1340,38 @@
         const dy = (e.clientY - startY) / zoom;
 
         if (mode === 'drag') {
-          const oldX = obj.x, oldY = obj.y;
           obj.x = Math.max(0, initX + dx);
           obj.y = Math.max(0, initY + dy);
-          if (obj.type === 'drawing' && obj.points) {
-            const deltaX = obj.x - oldX;
-            const deltaY = obj.y - oldY;
-            obj.points.forEach((p) => { p.x += deltaX; p.y += deltaY; });
+          if (obj.type === 'drawing' && initPoints) {
+            const deltaX = obj.x - initX;
+            const deltaY = obj.y - initY;
+            obj.points = initPoints.map((p) => ({ x: p.x + deltaX, y: p.y + deltaY }));
           }
           el.style.left = `${obj.x * zoom}px`;
           el.style.top = `${obj.y * zoom}px`;
         } else if (mode === 'resize') {
           const newW = Math.max(16, initW + dx);
           const newH = Math.max(14, initH + dy);
-          if (obj.type === 'drawing' && obj.points && initW > 0 && initH > 0) {
-            const sx = newW / obj.width;
-            const sy = newH / obj.height;
-            obj.points.forEach((p) => {
-              p.x = obj.x + (p.x - obj.x) * sx;
-              p.y = obj.y + (p.y - obj.y) * sy;
-            });
+          if (obj.type === 'drawing' && initPoints && initW > 0 && initH > 0) {
+            const sx = newW / initW;
+            const sy = newH / initH;
+            obj.points = initPoints.map((p) => ({
+              x: initX + (p.x - initX) * sx,
+              y: initY + (p.y - initY) * sy
+            }));
           }
           obj.width = newW;
           obj.height = newH;
           el.style.width = `${obj.width * zoom}px`;
           el.style.height = `${obj.height * zoom}px`;
-          if (obj.type === 'shape') el.innerHTML = this.buildShapeSvg(obj, zoom);
-          if (obj.type === 'drawing') el.innerHTML = this.buildDrawingSvg(obj, zoom);
+          if (obj.type === 'shape' || obj.type === 'drawing') {
+            const svgContent = el.querySelector('.obj-svg-content');
+            if (svgContent) {
+              svgContent.innerHTML = obj.type === 'shape'
+                ? this.buildShapeSvg(obj, zoom)
+                : this.buildDrawingSvg(obj, zoom);
+            }
+          }
         }
       });
 
@@ -1169,11 +1379,18 @@
         if (!mode) return;
         const moved = Math.abs(e.clientX - startX) > 2 || Math.abs(e.clientY - startY) > 2;
         mode = null;
+        initPoints = null;
         try { el.releasePointerCapture(e.pointerId); } catch (_) {}
         if (moved) {
           window.HistoryManager.push();
           this.renderObjectsLayer(pageNum);
         }
+      });
+
+      el.addEventListener('pointercancel', (e) => {
+        mode = null;
+        initPoints = null;
+        try { el.releasePointerCapture(e.pointerId); } catch (_) {}
       });
     },
 
@@ -1264,6 +1481,10 @@
         span.dataset.pdfFontSize = String(patch.fontSize);
         span.style.fontSize = `${patch.fontSize * zoom}px`;
         const frag = range.extractContents();
+        frag.querySelectorAll?.('[data-pdf-font-size], [style]').forEach((child) => {
+          child.removeAttribute('data-pdf-font-size');
+          if (child.style) child.style.removeProperty('font-size');
+        });
         span.appendChild(frag);
         range.insertNode(span);
         const newRange = document.createRange();
@@ -1275,6 +1496,11 @@
         span.dataset.pdfFontFamily = patch.fontFamily;
         span.style.fontFamily = this.cssFontForFamily(patch.fontFamily);
         const frag = range.extractContents();
+        frag.querySelectorAll?.('[data-pdf-font-family], [style], font[face]').forEach((child) => {
+          child.removeAttribute('data-pdf-font-family');
+          if (child.style) child.style.removeProperty('font-family');
+          if (child.tagName.toLowerCase() === 'font') child.removeAttribute('face');
+        });
         span.appendChild(frag);
         range.insertNode(span);
         const newRange = document.createRange();
@@ -1294,8 +1520,81 @@
       }
     },
 
-    applyPropChangeToSelection(patch) {
+    updateHtmlForWholeBlockPatch(html, patch) {
+      const root = document.createElement('div');
+      root.innerHTML = window.UI.sanitizeRichHtml(html || '');
+
+      const unwrapEl = (el) => {
+        const parent = el.parentNode;
+        if (!parent) return;
+        while (el.firstChild) parent.insertBefore(el.firstChild, el);
+        parent.removeChild(el);
+      };
+
+      const replaceTagWithSpan = (el) => {
+        const span = document.createElement('span');
+        for (const attr of Array.from(el.attributes)) {
+          span.setAttribute(attr.name, attr.value);
+        }
+        while (el.firstChild) span.appendChild(el.firstChild);
+        el.parentNode.replaceChild(span, el);
+        return span;
+      };
+
+      const walk = (parent) => {
+        const children = Array.from(parent.childNodes);
+        for (const node of children) {
+          if (node.nodeType !== 1) continue;
+          walk(node);
+
+          let el = node;
+          const tag = el.tagName.toLowerCase();
+
+          if (patch.bold !== undefined) {
+            if (el.style) el.style.removeProperty('font-weight');
+            if (tag === 'b' || tag === 'strong') {
+              el = replaceTagWithSpan(el);
+            }
+          }
+          if (patch.italic !== undefined) {
+            if (el.style) el.style.removeProperty('font-style');
+            if (tag === 'i' || tag === 'em') {
+              el = replaceTagWithSpan(el);
+            }
+          }
+          if (patch.color !== undefined) {
+            if (el.style) el.style.removeProperty('color');
+            if (el.tagName.toLowerCase() === 'font') el.removeAttribute('color');
+          }
+          if (patch.fontSize !== undefined) {
+            if (el.style) el.style.removeProperty('font-size');
+            el.removeAttribute('data-pdf-font-size');
+          }
+          if (patch.fontFamily !== undefined) {
+            if (el.style) el.style.removeProperty('font-family');
+            el.removeAttribute('data-pdf-font-family');
+            if (el.tagName.toLowerCase() === 'font') el.removeAttribute('face');
+          }
+
+          if (el.getAttribute('style') === '') {
+            el.removeAttribute('style');
+          }
+
+          const finalTag = el.tagName.toLowerCase();
+          if ((finalTag === 'span' || finalTag === 'font') && el.attributes.length === 0) {
+            unwrapEl(el);
+          }
+        }
+      };
+
+      walk(root);
+      return window.UI.sanitizeRichHtml(root.innerHTML);
+    },
+
+    applyPropChangeToSelection(patch, options = {}) {
       const pageNum = window.AppState.currentPage;
+      const skipHistory = !!options.skipHistory;
+      const previewOnly = !!options.previewOnly;
       const isInlineCapable =
         patch.bold !== undefined ||
         patch.italic !== undefined ||
@@ -1321,25 +1620,42 @@
 
           if (activeRange && selectedLen > 0 && selectedLen < totalLen) {
             this.applyInlinePatchToRange(span, activeRange, patch);
-            b.html = span.innerHTML;
+            b.html = window.UI.sanitizeRichHtml(span.innerHTML);
             b.text = span.textContent;
             b.edited = true;
             blockEl.classList.add('edited');
             blockEl.style.color = b.color || '#111111';
             const patchEl = document.querySelector(`.pdf-text-patch[data-patch-for="${b.id}"]`);
             if (patchEl) patchEl.style.display = 'block';
-            window.HistoryManager.push();
+            if (!skipHistory) window.HistoryManager.push();
             return;
           }
 
-          // Whole-block formatting (nothing highlighted or entire block highlighted)
+          // Whole-block formatting: update matching inline property overrides while preserving unrelated partial styles
           Object.assign(b, patch, { edited: true });
-          // Reset HTML to plain escaped text if toggling whole-block font/bold/italic/color so no stale inline span fights it
           if (isInlineCapable) {
-            b.html = window.UI.escapeHtml(b.text);
+            const baseHtml = b.html !== undefined ? b.html : window.UI.escapeHtml(b.text || '');
+            b.html = this.updateHtmlForWholeBlockPatch(baseHtml, patch);
           }
-          window.HistoryManager.push();
-          this.renderTextScanLayer(pageNum);
+          if (!skipHistory) window.HistoryManager.push();
+
+          if (previewOnly && blockEl && span) {
+            const zoom = window.AppState.zoom;
+            blockEl.classList.add('edited');
+            blockEl.style.fontSize = `${b.fontSize * zoom}px`;
+            blockEl.style.fontFamily = this.cssFontForFamily(b.fontFamily, b.rawFontId);
+            blockEl.style.fontWeight = b.bold ? '700' : '400';
+            blockEl.style.fontStyle = b.italic ? 'italic' : 'normal';
+            blockEl.style.textAlign = b.align || 'left';
+            blockEl.style.color = b.color || '#111111';
+            blockEl.style.caretColor = b.color || '#111111';
+            const patchEl = document.querySelector(`.pdf-text-patch[data-patch-for="${b.id}"]`);
+            if (patchEl) patchEl.style.display = 'block';
+            span.innerHTML = window.UI.sanitizeRichHtml(b.html);
+            this.rescaleInlineFonts(span, zoom);
+          } else {
+            this.renderTextScanLayer(pageNum);
+          }
           return;
         }
       }
@@ -1362,18 +1678,32 @@
 
           if (activeRange && selectedLen > 0 && selectedLen < totalLen) {
             this.applyInlinePatchToRange(editable, activeRange, patch);
-            o.html = editable.innerHTML;
+            o.html = window.UI.sanitizeRichHtml(editable.innerHTML);
             o.text = editable.textContent;
-            window.HistoryManager.push();
+            if (!skipHistory) window.HistoryManager.push();
             return;
           }
 
           Object.assign(o, patch);
           if (o.type === 'text' && isInlineCapable) {
-            o.html = window.UI.escapeHtml(o.text || '');
+            const baseHtml = o.html !== undefined ? o.html : window.UI.escapeHtml(o.text || '');
+            o.html = this.updateHtmlForWholeBlockPatch(baseHtml, patch);
           }
-          window.HistoryManager.push();
-          this.renderObjectsLayer(pageNum);
+          if (!skipHistory) window.HistoryManager.push();
+
+          if (previewOnly && o.type === 'text' && objEl && editable) {
+            const zoom = window.AppState.zoom;
+            objEl.style.fontSize = `${(o.fontSize || 16) * zoom}px`;
+            objEl.style.fontFamily = this.cssFontForFamily(o.fontFamily);
+            objEl.style.fontWeight = o.bold ? '700' : '400';
+            objEl.style.fontStyle = o.italic ? 'italic' : 'normal';
+            objEl.style.textAlign = o.align || 'left';
+            objEl.style.color = o.color || '#111111';
+            editable.innerHTML = window.UI.sanitizeRichHtml(o.html);
+            this.rescaleInlineFonts(editable, zoom);
+          } else {
+            this.renderObjectsLayer(pageNum);
+          }
           return;
         }
       }
@@ -1387,8 +1717,8 @@
         const activeRange = this.getActiveRangeInContainer(sheet);
         if (activeRange && isInlineCapable) {
           this.applyInlinePatchToRange(sheet, activeRange, patch);
-          docData.html = sheet.innerHTML;
-          window.HistoryManager.push();
+          docData.html = window.UI.sanitizeRichHtml(sheet.innerHTML);
+          if (!skipHistory) window.HistoryManager.push();
           return;
         }
 
@@ -1398,8 +1728,8 @@
           try { document.execCommand(cmd, false, null); } catch (_) {}
           docData.align = patch.align;
           sheet.style.textAlign = patch.align;
-          docData.html = sheet.innerHTML;
-          window.HistoryManager.push();
+          docData.html = window.UI.sanitizeRichHtml(sheet.innerHTML);
+          if (!skipHistory) window.HistoryManager.push();
           return;
         }
 
@@ -1411,7 +1741,7 @@
         sheet.style.textAlign = docData.align || 'left';
         sheet.style.fontWeight = docData.bold ? '700' : '400';
         sheet.style.fontStyle = docData.italic ? 'italic' : 'normal';
-        window.HistoryManager.push();
+        if (!skipHistory) window.HistoryManager.push();
       }
     },
 
@@ -1445,20 +1775,33 @@
       const list = document.getElementById('thumbnailsList');
       const doc = window.AppState.pdfJsDoc;
       if (!list || !doc) return;
+      this.cancelPendingThumbnails();
       list.innerHTML = '';
+      const mySession = this.thumbSessionId;
 
-      if (this.thumbObserver) this.thumbObserver.disconnect();
-      const renderThumb = (item) => {
-        if (item.dataset.rendered) return;
+      const renderThumb = async (item) => {
+        if (item.dataset.rendered || mySession !== this.thumbSessionId) return;
         item.dataset.rendered = '1';
         const pNum = parseInt(item.dataset.page, 10);
         const canvas = item.querySelector('canvas');
-        doc.getPage(pNum).then((page) => {
+        try {
+          const page = await doc.getPage(pNum);
+          if (mySession !== this.thumbSessionId || window.AppState.pdfJsDoc !== doc) return;
           const vp = page.getViewport({ scale: 0.25 });
           canvas.width = vp.width;
           canvas.height = vp.height;
-          page.render({ canvasContext: canvas.getContext('2d'), viewport: vp });
-        });
+          const task = page.render({ canvasContext: canvas.getContext('2d'), viewport: vp });
+          this.thumbRenderTasks.add(task);
+          try {
+            await task.promise;
+          } finally {
+            this.thumbRenderTasks.delete(task);
+          }
+        } catch (err) {
+          if (err?.name !== 'RenderingCancelledException') {
+            console.warn('Thumbnail render skipped:', err?.message || err);
+          }
+        }
       };
 
       this.thumbObserver = new IntersectionObserver(
@@ -1500,7 +1843,7 @@
         const blank = window.AppState.docCanvasByPage[p];
         if (blank && blank.html) {
           const tmp = document.createElement('div');
-          tmp.innerHTML = blank.html;
+          tmp.innerHTML = window.UI.sanitizeRichHtml(blank.html);
           out.push(`--- Page ${p} ---\n${tmp.innerText || tmp.textContent || ''}`);
         } else if (window.AppState.scannedTextByPage[p]) {
           const lines = window.AppState.scannedTextByPage[p].filter((b) => !b.deleted).map((b) => b.text);
