@@ -1,0 +1,6 @@
+{
+  "version": "3.2.0",
+  "build": "20261212.1",
+  "releasedAt": "2026-12-12",
+  "notes": "Auto-update engine, WebAPK install verification, security hardening, and full 23-tool audit fixes."
+}

@@ -1,10 +1,19 @@
 /* ==========================================================================
-   PDF Editor Studio v3.0 — App Bootstrap, Router, Theme, Dedicated WebAPK
-   Install Modal + One-Tap Installer & Action-Capable Bottom-Left AI Assistant
+   PDF Editor Studio v3.2 — App Bootstrap, Router, Theme, Auto-Update Engine,
+   Dedicated WebAPK Installer & Action-Capable Bottom-Left AI Assistant
    ========================================================================== */
 
 (function () {
   'use strict';
+
+  const LAST_CHECK_KEY = 'pdfstudio_last_update_check';
+  const LOOP_BUILD_KEY = 'pdfstudio_last_auto_update_build';
+  const LOOP_TS_KEY = 'pdfstudio_last_auto_update_ts';
+  const LOOP_COOLDOWN_MS = 30000;
+  const RUNTIME_RECHECK_MS = 15 * 60 * 1000;
+
+  let lastRuntimeCheckAt = Date.now();
+  let latestServerMeta = null;
 
   // ==================== ROUTER ====================
   window.AppRouter = {
@@ -21,6 +30,7 @@
       }
       if (viewName === 'settings') {
         updateStorageStats();
+        refreshSettingsVersionSummary();
       }
       window.UI.refreshIcons();
     }
@@ -45,7 +55,7 @@
       const grid = document.getElementById(containerId);
       if (!grid) return;
       if (!items.length) {
-        grid.innerHTML = `<div class="empty-state-inline">${emptyMessage}</div>`;
+        grid.innerHTML = `<div class="empty-state-inline">${window.UI.escapeHtml(emptyMessage)}</div>`;
         return;
       }
 
@@ -57,13 +67,13 @@
             <div class="file-thumb-icon">PDF</div>
             <div class="file-item-info">
               <div class="file-item-name" title="${window.UI.escapeHtml(doc.name)}">${window.UI.escapeHtml(doc.name)}</div>
-              <div class="file-item-meta">${doc.pages || 1} page${doc.pages > 1 ? 's' : ''} • ${window.UI.formatBytes(doc.size)} • ${new Date(doc.updatedAt).toLocaleDateString()}</div>
+              <div class="file-item-meta">${Number(doc.pages) || 1} page${Number(doc.pages) > 1 ? 's' : ''} • ${window.UI.formatBytes(doc.size)} • ${new Date(doc.updatedAt).toLocaleDateString()}</div>
             </div>
           </div>
           <div class="file-item-actions">
-            <button class="btn-primary btn-sm" data-open-doc="${doc.id}">Open</button>
-            <button class="btn-outline btn-sm" data-dl-doc="${doc.id}">Download</button>
-            <button class="btn-outline btn-sm" data-del-doc="${doc.id}" title="Delete" style="flex:0 0 auto;padding:7px 10px;">×</button>
+            <button class="btn-primary btn-sm" data-open-doc="${window.UI.escapeHtml(doc.id)}">Open</button>
+            <button class="btn-outline btn-sm" data-dl-doc="${window.UI.escapeHtml(doc.id)}">Download</button>
+            <button class="btn-outline btn-sm" data-del-doc="${window.UI.escapeHtml(doc.id)}" title="Delete" style="flex:0 0 auto;padding:7px 10px;">×</button>
           </div>
         </div>`
         )
@@ -119,6 +129,488 @@
     }
   }
 
+  // ==================== AUTO-UPDATE ENGINE & VERSION MODAL ====================
+  function getConnectionStability() {
+    if (!navigator.onLine) return { stable: false, reason: 'offline' };
+    const conn = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
+    if (conn) {
+      if (conn.saveData === true) return { stable: false, reason: 'save-data' };
+      if (conn.effectiveType === 'slow-2g' || conn.effectiveType === '2g') {
+        return { stable: false, reason: 'slow-2g' };
+      }
+      if (typeof conn.rtt === 'number' && conn.rtt > 1200) {
+        return { stable: false, reason: 'high-rtt' };
+      }
+    }
+    return { stable: true, reason: 'online' };
+  }
+
+  async function fetchRemoteVersion(timeoutMs = 1800) {
+    if (!navigator.onLine) return null;
+    const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
+    try {
+      const res = await fetch(`/version.json?t=${Date.now()}`, {
+        cache: 'no-store',
+        signal: ctrl ? ctrl.signal : undefined
+      });
+      if (!res.ok) return null;
+      const data = await res.json();
+      if (!data || data.offline || !data.version || !data.build) return null;
+      latestServerMeta = data;
+      try { localStorage.setItem(LAST_CHECK_KEY, String(Date.now())); } catch (_) {}
+      lastRuntimeCheckAt = Date.now();
+      return data;
+    } catch (_) {
+      return null;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  function isVersionNewerOrChanged(remote) {
+    if (!remote) return false;
+    return remote.version !== window.APP_VERSION || remote.build !== window.APP_BUILD;
+  }
+
+  function shouldBreakReloadLoop(targetKey) {
+    try {
+      const lastBuild = sessionStorage.getItem(LOOP_BUILD_KEY);
+      const lastTs = parseInt(sessionStorage.getItem(LOOP_TS_KEY) || '0', 10);
+      return lastBuild === targetKey && Date.now() - lastTs < LOOP_COOLDOWN_MS;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function markAutoUpdateAttempt(targetKey) {
+    try {
+      sessionStorage.setItem(LOOP_BUILD_KEY, targetKey);
+      sessionStorage.setItem(LOOP_TS_KEY, String(Date.now()));
+    } catch (_) {}
+  }
+
+  async function getSwAndCacheInfo() {
+    let swState = 'Unsupported';
+    let reg = null;
+    if ('serviceWorker' in navigator) {
+      try {
+        reg = await navigator.serviceWorker.getRegistration('/');
+        if (!reg) swState = 'Not registered';
+        else if (reg.waiting) swState = 'Update waiting';
+        else if (reg.installing) swState = 'Installing';
+        else if (reg.active) swState = 'Active';
+        else swState = 'Registered';
+      } catch (_) {
+        swState = 'Unavailable';
+      }
+    }
+
+    let cacheName = `pdf-editor-studio-v${window.APP_VERSION}`;
+    let totalCount = 0;
+    let appCount = 0;
+    let cdnCount = 0;
+    if ('caches' in window) {
+      try {
+        const keys = await caches.keys();
+        const studioKeys = keys.filter((k) => k.startsWith('pdf-editor-studio-'));
+        const activeKey = studioKeys[studioKeys.length - 1] || keys[0];
+        if (activeKey) {
+          cacheName = activeKey;
+          const cache = await caches.open(activeKey);
+          const reqs = await cache.keys();
+          totalCount = reqs.length;
+          for (const req of reqs) {
+            try {
+              const u = new URL(req.url);
+              if (u.origin === location.origin) appCount++;
+              else cdnCount++;
+            } catch (_) {
+              appCount++;
+            }
+          }
+        }
+      } catch (_) {}
+    }
+
+    return { swState, reg, cacheName, totalCount, appCount, cdnCount };
+  }
+
+  async function refreshAppShellInCache(cacheName) {
+    if (!('caches' in window)) return;
+    const shellUrls = [
+      '/',
+      '/index.html',
+      '/manifest.json',
+      '/css/styles.css',
+      '/js/pwa-boot.js',
+      '/js/config.js',
+      '/js/editor-core.js',
+      '/js/editor-tools.js',
+      '/js/pdf-export.js',
+      '/js/converters.js',
+      '/js/app.js'
+    ];
+    try {
+      const cache = await caches.open(cacheName || `pdf-editor-studio-v${window.APP_VERSION}`);
+      await Promise.allSettled(
+        shellUrls.map((url) =>
+          fetch(url, { cache: 'reload' }).then((res) => {
+            if (res && res.ok) return cache.put(url, res);
+          })
+        )
+      );
+    } catch (_) {}
+  }
+
+  async function activateWaitingOrReload(reg) {
+    let reloaded = false;
+    const reloadOnce = () => {
+      if (reloaded) return;
+      reloaded = true;
+      window.AppState.allowUnloadForUpdate = true;
+      window.location.reload();
+    };
+
+    if ('serviceWorker' in navigator && reg) {
+      try {
+        await reg.update();
+      } catch (_) {}
+
+      const waitWorker = reg.waiting || reg.installing;
+      if (waitWorker && waitWorker.state !== 'installed' && !reg.waiting) {
+        await new Promise((resolve) => {
+          const timer = setTimeout(resolve, 4500);
+          waitWorker.addEventListener('statechange', () => {
+            if (waitWorker.state === 'installed' || waitWorker.state === 'redundant') {
+              clearTimeout(timer);
+              resolve();
+            }
+          });
+        });
+      }
+
+      if (reg.waiting) {
+        navigator.serviceWorker.addEventListener('controllerchange', reloadOnce, { once: true });
+        try {
+          reg.waiting.postMessage({ type: 'SKIP_WAITING' });
+        } catch (_) {}
+        setTimeout(reloadOnce, 2200);
+        return;
+      }
+
+      if (reg.active) {
+        try {
+          reg.active.postMessage({ type: 'REFRESH_SHELL' });
+        } catch (_) {}
+      }
+    }
+
+    await refreshAppShellInCache();
+    reloadOnce();
+  }
+
+  function refreshSettingsVersionSummary() {
+    const el = document.getElementById('settingsVersionSummary');
+    if (el) {
+      el.textContent = `Installed v${window.APP_VERSION} (Build ${window.APP_BUILD}) • Check release notes, offline cache & force update`;
+    }
+  }
+
+  function showRuntimeUpdateBanner(remote) {
+    const banner = document.getElementById('runtimeUpdateBanner');
+    const txt = document.getElementById('runtimeUpdateBannerText');
+    if (!banner || !txt) return;
+    const verLabel = remote?.version ? `v${remote.version}` : 'New Build';
+    txt.textContent = window.AppState.dirty
+      ? `Update Ready (${verLabel}) — Reload When Saved`
+      : `Update Ready (${verLabel}) — Click Reload to apply`;
+    banner.classList.remove('hidden');
+  }
+
+  async function runBootUpdateCheck() {
+    const splashText = document.getElementById('bootSplashText');
+    const dismissSplash = () => {
+      window.__bootSplashUpdating = false;
+      window.__dismissBootSplashNow?.();
+    };
+
+    const stability = getConnectionStability();
+    if (!stability.stable) {
+      if (splashText) {
+        splashText.textContent =
+          stability.reason === 'offline' ? 'Starting in offline mode...' : 'Opening cached studio...';
+      }
+      setTimeout(dismissSplash, 40);
+      return;
+    }
+
+    const normalFailSafe = setTimeout(() => {
+      if (!window.__bootSplashUpdating) dismissSplash();
+    }, 2050);
+
+    try {
+      const [remoteRes, regRes] = await Promise.allSettled([
+        fetchRemoteVersion(1800),
+        'serviceWorker' in navigator ? navigator.serviceWorker.getRegistration('/') : Promise.resolve(null)
+      ]);
+      const remote = remoteRes.status === 'fulfilled' ? remoteRes.value : null;
+      const reg = regRes.status === 'fulfilled' ? regRes.value : null;
+
+      const hasUpdate = isVersionNewerOrChanged(remote) || !!reg?.waiting;
+      if (!hasUpdate) {
+        clearTimeout(normalFailSafe);
+        dismissSplash();
+        return;
+      }
+
+      const targetKey = remote ? `${remote.version}|${remote.build}` : 'waiting-sw';
+      if (shouldBreakReloadLoop(targetKey)) {
+        clearTimeout(normalFailSafe);
+        dismissSplash();
+        return;
+      }
+
+      window.__bootSplashUpdating = true;
+      clearTimeout(normalFailSafe);
+      markAutoUpdateAttempt(targetKey);
+
+      if (splashText) {
+        splashText.textContent = `Updating PDF Editor to v${remote?.version || window.APP_VERSION}...`;
+      }
+
+      // Bounded 8-second cap so a mid-download network drop can never hang boot
+      const hardCap = setTimeout(() => dismissSplash(), 8000);
+      try {
+        await activateWaitingOrReload(reg);
+      } finally {
+        clearTimeout(hardCap);
+      }
+    } catch (_) {
+      clearTimeout(normalFailSafe);
+      dismissSplash();
+    }
+  }
+
+  async function runQuietRuntimeUpdateCheck() {
+    if (!getConnectionStability().stable) return;
+    try {
+      const [remote, reg] = await Promise.all([
+        fetchRemoteVersion(1800),
+        'serviceWorker' in navigator ? navigator.serviceWorker.getRegistration('/') : Promise.resolve(null)
+      ]);
+      if (isVersionNewerOrChanged(remote) || reg?.waiting) {
+        showRuntimeUpdateBanner(remote);
+      }
+    } catch (_) {}
+  }
+
+  function initUpdatesUi() {
+    refreshSettingsVersionSummary();
+
+    const modal = document.getElementById('updatesModal');
+    const openBtns = [
+      document.getElementById('btnOpenUpdatesModal'),
+      document.getElementById('updatesInfoRow')
+    ];
+    const closeBtns = [
+      document.getElementById('btnCloseUpdatesModal'),
+      document.getElementById('btnFooterCloseUpdatesModal')
+    ];
+
+    const renderUpdatesModalInfo = async (probeRemote = true) => {
+      const installedEl = document.getElementById('updInstalledVersion');
+      const serverEl = document.getElementById('updServerVersion');
+      const checkedEl = document.getElementById('updLastChecked');
+      const notesEl = document.getElementById('updReleaseNotes');
+      const cacheEl = document.getElementById('updCacheStatus');
+      const bannerEl = document.getElementById('updStatusBanner');
+
+      if (bannerEl) {
+        bannerEl.classList.add('hidden');
+        bannerEl.textContent = '';
+      }
+
+      if (installedEl) {
+        installedEl.textContent = `v${window.APP_VERSION} (Build ${window.APP_BUILD})`;
+      }
+      if (notesEl) {
+        notesEl.textContent = latestServerMeta?.notes || window.APP_UPDATE_NOTES;
+      }
+
+      const lastTs = parseInt((() => { try { return localStorage.getItem(LAST_CHECK_KEY) || '0'; } catch (_) { return '0'; } })(), 10);
+      if (checkedEl) {
+        checkedEl.textContent = lastTs > 0 ? new Date(lastTs).toLocaleString() : 'Never';
+      }
+
+      if (serverEl) {
+        serverEl.textContent = navigator.onLine ? 'Checking server...' : 'Offline — running local build';
+      }
+
+      const swPromise = getSwAndCacheInfo();
+      const remote = probeRemote && navigator.onLine ? await fetchRemoteVersion(3500) : latestServerMeta;
+      const swInfo = await swPromise;
+
+      if (serverEl) {
+        if (!navigator.onLine) {
+          serverEl.textContent = 'Offline — running local build';
+        } else if (remote) {
+          const badge = isVersionNewerOrChanged(remote) ? ' (Update available)' : ' (Up to date)';
+          serverEl.textContent = `v${remote.version} (Build ${remote.build})${badge}`;
+        } else {
+          serverEl.textContent = 'Server unreachable — using local build';
+        }
+      }
+
+      const updatedTs = parseInt((() => { try { return localStorage.getItem(LAST_CHECK_KEY) || '0'; } catch (_) { return '0'; } })(), 10);
+      if (checkedEl) {
+        checkedEl.textContent = updatedTs > 0 ? new Date(updatedTs).toLocaleString() : 'Just now';
+      }
+
+      if (notesEl) {
+        notesEl.textContent = remote?.notes || window.APP_UPDATE_NOTES;
+      }
+
+      if (cacheEl) {
+        cacheEl.textContent = `${swInfo.swState} • ${swInfo.totalCount} cached (${swInfo.appCount} app + ${swInfo.cdnCount} CDN)`;
+      }
+    };
+
+    const openUpdatesModal = async () => {
+      modal?.classList.remove('hidden');
+      window.UI.refreshIcons();
+      await renderUpdatesModalInfo(true);
+    };
+
+    const closeUpdatesModal = () => modal?.classList.add('hidden');
+
+    openBtns.forEach((el) => {
+      el?.addEventListener('click', (e) => {
+        if (e.currentTarget === document.getElementById('updatesInfoRow') && e.target.closest('#btnOpenUpdatesModal')) {
+          return;
+        }
+        openUpdatesModal();
+      });
+    });
+    document.getElementById('updatesInfoRow')?.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        openUpdatesModal();
+      }
+    });
+
+    closeBtns.forEach((b) => b?.addEventListener('click', closeUpdatesModal));
+    modal?.addEventListener('click', (e) => {
+      if (e.target === modal) closeUpdatesModal();
+    });
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && modal && !modal.classList.contains('hidden')) {
+        closeUpdatesModal();
+      }
+    });
+
+    document.getElementById('btnCheckUpdatesNow')?.addEventListener('click', async () => {
+      await renderUpdatesModalInfo(true);
+      if (!navigator.onLine) {
+        window.UI.toast('Offline — running local build.', 'info');
+      } else if (isVersionNewerOrChanged(latestServerMeta)) {
+        window.UI.toast(`Update v${latestServerMeta.version} is available!`, 'info');
+      } else {
+        window.UI.toast('You are on the latest version.', 'success', 2200);
+      }
+    });
+
+    document.getElementById('btnForceUpdateNow')?.addEventListener('click', async () => {
+      const bannerEl = document.getElementById('updStatusBanner');
+      const forceBtn = document.getElementById('btnForceUpdateNow');
+      const showNote = (msg) => {
+        if (!bannerEl) return;
+        bannerEl.textContent = msg;
+        bannerEl.classList.remove('hidden');
+      };
+
+      // 1. Verify online connectivity first — NEVER wipe offline caches while offline
+      if (!navigator.onLine) {
+        const msg = 'You are offline. Connect to a stable internet connection before forcing an update — offline caches were kept intact.';
+        showNote(msg);
+        window.UI.toast('Offline: cannot force update right now.', 'error', 4500);
+        return;
+      }
+
+      // 2. Check unsaved edits before reloading
+      if (window.AppState.dirty) {
+        const proceed = window.confirm(
+          'You have unsaved edits in the PDF Editor. Force updating will reload the app and discard unsaved edits unless you save first. Continue?'
+        );
+        if (!proceed) return;
+      }
+
+      if (forceBtn) forceBtn.disabled = true;
+      showNote('Verifying server connectivity & latest manifest...');
+
+      try {
+        // 3. Fetch /version.json?t=... with cache: 'no-store' and 5s AbortController timeout
+        const remote = await fetchRemoteVersion(5000);
+        if (!remote) {
+          showNote('Could not reach update server within 5s. Offline caches were preserved safely.');
+          window.UI.toast('Update server unreachable. Offline cache preserved.', 'error', 4500);
+          return;
+        }
+
+        showNote(`Applying v${remote.version} (Build ${remote.build})...`);
+
+        const reg = 'serviceWorker' in navigator ? await navigator.serviceWorker.getRegistration('/') : null;
+        if (reg) {
+          try { await reg.update(); } catch (_) {}
+        }
+
+        // Clear only stale Service Worker caches (keep IndexedDB LocalVault, signatures, and settings safe!)
+        if ('caches' in window) {
+          try {
+            const keys = await caches.keys();
+            const currentCache = `pdf-editor-studio-v${remote.version}`;
+            await Promise.all(
+              keys
+                .filter((k) => k !== currentCache && k !== `pdf-editor-studio-v${window.APP_VERSION}`)
+                .map((k) => caches.delete(k))
+            );
+          } catch (_) {}
+        }
+
+        await activateWaitingOrReload(reg);
+      } catch (err) {
+        showNote(`Update failed safely: ${err.message}. Offline data was kept intact.`);
+        window.UI.toast(`Update failed: ${err.message}`, 'error', 4500);
+      } finally {
+        if (forceBtn) forceBtn.disabled = false;
+      }
+    });
+
+    // Non-intrusive runtime update banner actions
+    document.getElementById('btnApplyRuntimeUpdate')?.addEventListener('click', async () => {
+      if (window.AppState.dirty) {
+        const ok = window.confirm('You have unsaved edits in the Editor. Reload now to apply the update?');
+        if (!ok) return;
+      }
+      const reg = 'serviceWorker' in navigator ? await navigator.serviceWorker.getRegistration('/') : null;
+      await activateWaitingOrReload(reg);
+    });
+
+    document.getElementById('btnDismissRuntimeUpdate')?.addEventListener('click', () => {
+      document.getElementById('runtimeUpdateBanner')?.classList.add('hidden');
+    });
+
+    window.addEventListener('online', () => {
+      runQuietRuntimeUpdateCheck();
+    });
+
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible' && Date.now() - lastRuntimeCheckAt > RUNTIME_RECHECK_MS) {
+        runQuietRuntimeUpdateCheck();
+      }
+    });
+  }
+
   // ==================== DEDICATED WEBAPK / PWA INSTALL MANAGER ====================
   function isRunningStandalone() {
     return (
@@ -137,24 +629,29 @@
     return 'desktop';
   }
 
+  function isInAppWebView() {
+    const ua = navigator.userAgent || '';
+    return /FBAN|FBAV|Instagram|Line\/|MicroMessenger|Telegram|WhatsApp|; wv\)/i.test(ua);
+  }
+
   function initOfflineAndPwa() {
     const headerInstallBtn = document.getElementById('btnOfflineInstall');
     const settingsInstallBtn = document.getElementById('btnSettingsInstallPwa');
     const settingsInstallHint = document.getElementById('pwaInstallHint');
     const modal = document.getElementById('installAppModal');
     const modalOneTapBtn = document.getElementById('btnModalOneTapInstall');
+    const readyBadge = document.getElementById('installReadyBadge');
     const statusNote = document.getElementById('installStatusNote');
+    const selfCheckList = document.getElementById('installSelfCheckList');
     const closeBtns = [
       document.getElementById('btnCloseInstallModal'),
       document.getElementById('btnFooterCloseInstallModal')
     ];
 
-    // Pick up any prompt captured early in <head>
     if (window.__deferredPwaPrompt) {
       window.AppState.deferredInstallPrompt = window.__deferredPwaPrompt;
     }
 
-    // Register root Service Worker for full WebAPK eligibility & offline asset caching
     if (
       'serviceWorker' in navigator &&
       (location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1')
@@ -165,15 +662,75 @@
         .catch((e) => console.warn('SW register:', e));
     }
 
-    // Highlight the current device OS guide card inside the Install modal
     const currentOs = detectDeviceOs();
     document.querySelectorAll('.install-guide-card[data-os-card]').forEach((card) => {
       card.classList.toggle('is-current-os', card.dataset.osCard === currentOs);
     });
 
+    const runInstallSelfCheck = async () => {
+      if (!selfCheckList) return;
+      const rows = [];
+
+      const secureOk = !!window.isSecureContext;
+      rows.push({
+        label: 'HTTPS / Secure Origin',
+        status: secureOk ? 'Pass' : 'Blocked',
+        cls: secureOk ? 'check-ok' : 'check-fail'
+      });
+
+      let swStatusText = 'Missing';
+      let swCls = 'check-fail';
+      if ('serviceWorker' in navigator) {
+        try {
+          const reg = await navigator.serviceWorker.getRegistration('/');
+          if (reg?.active) {
+            swStatusText = navigator.serviceWorker.controller ? 'Active & Controlling' : 'Active';
+            swCls = 'check-ok';
+          } else if (reg?.installing || reg?.waiting) {
+            swStatusText = 'Installing';
+            swCls = 'check-warn';
+          }
+        } catch (_) {}
+      }
+      rows.push({ label: 'Service Worker (/sw.js)', status: swStatusText, cls: swCls });
+
+      let manifestText = 'Checking...';
+      let manifestCls = 'check-warn';
+      try {
+        const res = await fetch('/manifest.json', { cache: 'no-cache' });
+        if (res.ok) {
+          const mf = await res.json();
+          const has192 = Array.isArray(mf.icons) && mf.icons.some((ic) => ic.sizes?.includes('192x192'));
+          const has512 = Array.isArray(mf.icons) && mf.icons.some((ic) => ic.sizes?.includes('512x512'));
+          const hasMaskable = Array.isArray(mf.icons) && mf.icons.some((ic) => String(ic.purpose || '').includes('maskable'));
+          if (mf.display === 'standalone' && mf.start_url && has192 && has512 && hasMaskable) {
+            manifestText = 'Valid (Standalone + Icons)';
+            manifestCls = 'check-ok';
+          } else {
+            manifestText = 'Incomplete icons/display';
+            manifestCls = 'check-warn';
+          }
+        } else {
+          manifestText = `HTTP ${res.status}`;
+          manifestCls = 'check-fail';
+        }
+      } catch (_) {
+        manifestText = 'Unavailable';
+        manifestCls = 'check-warn';
+      }
+      rows.push({ label: 'WebAPK Manifest & Icons', status: manifestText, cls: manifestCls });
+
+      selfCheckList.innerHTML = rows
+        .map(
+          (r) =>
+            `<div class="check-item"><span>${window.UI.escapeHtml(r.label)}</span><span class="${r.cls}">${window.UI.escapeHtml(r.status)}</span></div>`
+        )
+        .join('');
+    };
+
     const syncInstallUi = () => {
       const standalone = isRunningStandalone();
-      const hasNativePrompt = !!window.AppState.deferredInstallPrompt;
+      const hasNativePrompt = !!(window.AppState.deferredInstallPrompt || window.__deferredPwaPrompt);
 
       if (headerInstallBtn) {
         headerInstallBtn.style.display = standalone ? 'none' : 'grid';
@@ -181,32 +738,59 @@
 
       if (settingsInstallBtn) {
         if (standalone) {
-          settingsInstallBtn.textContent = 'App Installed';
+          settingsInstallBtn.textContent = 'Installed as Dedicated App';
           settingsInstallBtn.disabled = true;
           if (settingsInstallHint) {
-            settingsInstallHint.textContent = 'You are running the dedicated offline PDF Editor app.';
+            settingsInstallHint.textContent = 'You are running the dedicated offline PDF Editor WebAPK.';
           }
         } else {
-          settingsInstallBtn.textContent = 'Install App';
+          settingsInstallBtn.textContent = hasNativePrompt ? 'Install App (Ready)' : 'Install App';
           settingsInstallBtn.disabled = false;
         }
       }
 
-      if (modalOneTapBtn) {
-        modalOneTapBtn.classList.remove('installed');
+      if (readyBadge) {
+        readyBadge.className = 'status-pill-neutral';
         if (standalone) {
-          modalOneTapBtn.textContent = 'Already Installed on This Device';
+          readyBadge.textContent = 'Dedicated App Active';
+          readyBadge.className = 'status-pill-on';
+        } else if (hasNativePrompt) {
+          readyBadge.textContent = 'Native WebAPK Ready';
+          readyBadge.className = 'status-pill-neutral status-pill-ready';
+        } else if (currentOs === 'ios') {
+          readyBadge.textContent = 'Safari Manual Add';
+        } else {
+          readyBadge.textContent = 'Browser Menu Install';
+        }
+      }
+
+      if (modalOneTapBtn) {
+        modalOneTapBtn.classList.remove('installed', 'hidden');
+        if (standalone) {
+          modalOneTapBtn.textContent = 'Installed as Dedicated App';
           modalOneTapBtn.disabled = true;
           modalOneTapBtn.classList.add('installed');
         } else if (hasNativePrompt) {
           modalOneTapBtn.textContent = 'Install App Now (One-Tap)';
           modalOneTapBtn.disabled = false;
         } else if (currentOs === 'ios') {
-          modalOneTapBtn.textContent = 'Follow iOS Safari Steps Below';
-          modalOneTapBtn.disabled = false;
+          // Do not show a misleading one-tap install button on iOS/iPadOS Safari
+          modalOneTapBtn.classList.add('hidden');
         } else {
-          modalOneTapBtn.textContent = 'Install App Now (One-Tap)';
+          modalOneTapBtn.textContent = 'Install via Browser Menu (See Status)';
           modalOneTapBtn.disabled = false;
+        }
+      }
+
+      if (statusNote && !standalone && !hasNativePrompt) {
+        if (currentOs === 'ios') {
+          statusNote.textContent =
+            'iOS/iPadOS Safari requires manual installation: tap the Share icon at the bottom of Safari and choose "Add to Home Screen".';
+          statusNote.classList.remove('hidden');
+        } else if (isInAppWebView()) {
+          statusNote.textContent =
+            'You opened this inside an in-app browser/WebView, which blocks WebAPK installs. Open in Chrome or Edge, then tap ⋮ → "Install app".';
+          statusNote.classList.remove('hidden');
         }
       }
     };
@@ -217,6 +801,7 @@
         statusNote.textContent = '';
       }
       syncInstallUi();
+      runInstallSelfCheck();
       modal?.classList.remove('hidden');
       window.UI.refreshIcons();
     };
@@ -225,7 +810,6 @@
       modal?.classList.add('hidden');
     };
 
-    // Listen for early or late native WebAPK install prompt readiness
     window.addEventListener('pwa-prompt-ready', () => {
       window.AppState.deferredInstallPrompt = window.__deferredPwaPrompt;
       syncInstallUi();
@@ -246,7 +830,6 @@
       window.UI.toast('PDF Editor App installed! You can now launch it offline from your home screen.', 'success', 5000);
     });
 
-    // Header cloud icon & Settings "Install App" button both open the dedicated Install modal
     headerInstallBtn?.addEventListener('click', openInstallModal);
     settingsInstallBtn?.addEventListener('click', openInstallModal);
     closeBtns.forEach((btn) => btn?.addEventListener('click', closeInstallModal));
@@ -259,7 +842,6 @@
       }
     });
 
-    // One-Tap Native WebAPK Installer Button inside the Modal
     modalOneTapBtn?.addEventListener('click', async () => {
       if (isRunningStandalone()) return;
 
@@ -274,7 +856,8 @@
             window.AppState.deferredInstallPrompt = null;
             closeInstallModal();
           } else if (statusNote) {
-            statusNote.textContent = 'Install dismissed. You can tap the button again or use your browser menu anytime.';
+            statusNote.textContent =
+              'Install prompt dismissed. Browsers may enforce a short cooldown before showing one-tap again — you can install anytime from the browser ⋮ menu → "Install app".';
             statusNote.classList.remove('hidden');
           }
           syncInstallUi();
@@ -284,17 +867,19 @@
         }
       }
 
-      // Clear guidance when browser hasn't offered the one-tap WebAPK prompt (e.g. iOS Safari or already installed/dismissed)
       if (statusNote) {
         if (currentOs === 'ios') {
           statusNote.textContent =
-            'Safari on iOS/iPadOS requires adding manually: tap the Share button at the bottom of Safari, then select "Add to Home Screen".';
+            'Safari on iOS/iPadOS requires manual adding: tap the Share button, then select "Add to Home Screen".';
+        } else if (isInAppWebView()) {
+          statusNote.textContent =
+            'In-app WebViews cannot mint WebAPKs. Open this URL in Chrome, Edge, or Brave and choose menu → "Install app".';
         } else if (currentOs === 'android') {
           statusNote.textContent =
-            'If one-tap did not pop up, remove any old home-screen shortcut first, reload this page once, or tap Chrome\'s ⋮ menu → "Install app" (choose "Install", not "Create shortcut").';
+            'One-tap prompt has not fired yet (either the WebAPK is already installed, recently dismissed during cooldown, or not Chromium). Open Chrome\'s ⋮ menu → "Install app" — choose "Install", NOT "Create shortcut".';
         } else {
           statusNote.textContent =
-            'Your browser did not trigger one-tap install (it may already be installed or in Incognito). Use the Install icon in your address bar or browser menu.';
+            'Native one-tap prompt is not active (app may already be installed, in Incognito/non-Chromium, or in cooldown). Use your browser menu → "Install app" (choose Install, not Create shortcut).';
         }
         statusNote.classList.remove('hidden');
       }
@@ -355,11 +940,10 @@
       });
     };
 
-    const appendMsg = (text, role = 'bot', isHtml = false) => {
+    const appendMsg = (text, role = 'bot') => {
       const div = document.createElement('div');
       div.className = `ai-msg ${role}`;
-      if (isHtml) div.innerHTML = text;
-      else div.textContent = text;
+      div.textContent = text;
       messages.appendChild(div);
       messages.scrollTop = messages.scrollHeight;
       return div;
@@ -546,10 +1130,13 @@
             : '\n\nNo PDF loaded yet.';
           const geminiModel = window.AppState.settings.geminiModel || 'gemini-2.5-flash';
           const res = await fetch(
-            `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(geminiModel)}:generateContent?key=${encodeURIComponent(window.AppState.settings.geminiKey)}`,
+            `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(geminiModel)}:generateContent`,
             {
               method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
+              headers: {
+                'Content-Type': 'application/json',
+                'x-goog-api-key': window.AppState.settings.geminiKey
+              },
               body: JSON.stringify({
                 contents: [{
                   parts: [{
@@ -566,6 +1153,7 @@
               statusMsg.textContent = reply.trim();
               return;
             }
+            window.UI.toast('Gemini returned an empty response.', 'error', 4000);
           } else {
             let errMsg = `HTTP ${res.status}`;
             try {
@@ -781,9 +1369,20 @@
     document.getElementById('btnSaveApiKey')?.addEventListener('click', () => {
       const val = (keyInput?.value || '').trim();
       window.AppState.settings.geminiKey = val;
-      try { localStorage.setItem('pdfstudio_gemini_key', val); } catch (_) {}
+      try {
+        if (val) localStorage.setItem('pdfstudio_gemini_key', val);
+        else localStorage.removeItem('pdfstudio_gemini_key');
+      } catch (_) {}
       window.refreshAiModeLabel?.();
       window.UI.toast(val ? 'API key saved locally in browser' : 'Switched to Offline Action Agent mode', 'success');
+    });
+
+    document.getElementById('btnClearApiKey')?.addEventListener('click', () => {
+      if (keyInput) keyInput.value = '';
+      window.AppState.settings.geminiKey = '';
+      try { localStorage.removeItem('pdfstudio_gemini_key'); } catch (_) {}
+      window.refreshAiModeLabel?.();
+      window.UI.toast('Gemini API key cleared — using Offline Action Agent mode', 'info');
     });
 
     const modelSel = document.getElementById('settingGeminiModel');
@@ -805,7 +1404,7 @@
     });
 
     window.addEventListener('beforeunload', (e) => {
-      if (window.AppState.dirty) {
+      if (window.AppState.dirty && !window.AppState.allowUnloadForUpdate) {
         e.preventDefault();
         e.returnValue = '';
       }
@@ -825,9 +1424,12 @@
     window.EditorTools?.init();
     window.Converters?.init();
     initOfflineAndPwa();
+    initUpdatesUi();
     initAiAssistant();
     window.AppHome.refreshLibraries();
     window.UI.refreshIcons();
+
+    runBootUpdateCheck();
   }
 
   document.addEventListener('DOMContentLoaded', bootstrap);

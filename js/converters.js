@@ -496,17 +496,18 @@
       const zip = new window.JSZip();
       const used = new Set();
       for (const out of outputs) {
-        let name = out.name;
+        const cleanOrig = window.UI.sanitizeArchiveName(out.name, 'output');
+        let name = cleanOrig;
         let c = 1;
         while (used.has(name)) {
-          const dot = out.name.lastIndexOf('.');
-          name = dot > 0 ? `${out.name.slice(0, dot)}_${c++}${out.name.slice(dot)}` : `${out.name}_${c++}`;
+          const dot = cleanOrig.lastIndexOf('.');
+          name = dot > 0 ? `${cleanOrig.slice(0, dot)}_${c++}${cleanOrig.slice(dot)}` : `${cleanOrig}_${c++}`;
         }
         used.add(name);
         zip.file(name, out.blob || out.bytes);
       }
       const blob = await zip.generateAsync({ type: 'blob', compression: 'DEFLATE' });
-      return { blob, fileName: `${toolKey}_results.zip`, count: outputs.length };
+      return { blob, fileName: `${window.UI.sanitizeArchiveName(toolKey, 'results')}_results.zip`, count: outputs.length };
     },
 
     async deliverOutputs(outputs, toolKey, asZip) {
@@ -522,9 +523,18 @@
 
       if (toolKey === 'compress-zip') {
         const zip = new window.JSZip();
+        const used = new Set();
         for (let i = 0; i < total; i++) {
           onProgress(((i + 1) / total) * 85, `Packing ${files[i].name}...`);
-          zip.file(files[i].name, await files[i].arrayBuffer());
+          const cleanName = window.UI.sanitizeArchiveName(files[i].name, `file_${i + 1}`);
+          let uniqueName = cleanName;
+          let c = 1;
+          while (used.has(uniqueName)) {
+            const dot = cleanName.lastIndexOf('.');
+            uniqueName = dot > 0 ? `${cleanName.slice(0, dot)}_${c++}${cleanName.slice(dot)}` : `${cleanName}_${c++}`;
+          }
+          used.add(uniqueName);
+          zip.file(uniqueName, await files[i].arrayBuffer());
         }
         return [{ name: 'compressed_files.zip', blob: await zip.generateAsync({ type: 'blob', compression: 'DEFLATE' }) }];
       }
@@ -617,14 +627,29 @@
 
       if (toolKey === 'esign-pdf' && (opts.signatureUrl || this.batchSignatureUrl)) {
         const sigUrl = opts.signatureUrl || this.batchSignatureUrl;
+        if (!window.UI.isValidSignatureDataUrl(sigUrl)) {
+          throw new Error('Invalid signature image format.');
+        }
         onProgress(50, 'Embedding signature...');
         const doc = await window.PDFLib.PDFDocument.load(await files[0].arrayBuffer(), { ignoreEncryption: true });
         const img = await window.PdfExporter.embedDataUrlImage(doc, sigUrl);
         const lastPage = doc.getPage(doc.getPageCount() - 1);
-        const { width } = lastPage.getSize();
-        const drawW = 160;
+        const cropBox = lastPage.getCropBox() || lastPage.getMediaBox();
+        const rotAngle = ((lastPage.getRotation()?.angle || 0) % 360 + 360) % 360;
+        const vpW = rotAngle === 90 || rotAngle === 270 ? cropBox.height : cropBox.width;
+        const vpH = rotAngle === 90 || rotAngle === 270 ? cropBox.width : cropBox.height;
+        const drawW = Math.min(160, vpW * 0.4);
         const drawH = (img.height / img.width) * drawW;
-        lastPage.drawImage(img, { x: Math.max(24, width - drawW - 36), y: 36, width: drawW, height: drawH });
+        const vx = Math.max(20, vpW - drawW - 36);
+        const vy = Math.max(20, vpH - drawH - 36);
+        const pt = window.PdfExporter.viewportToPdfPoint(vx, vy + drawH, cropBox, rotAngle);
+        lastPage.drawImage(img, {
+          x: pt.x,
+          y: pt.y,
+          width: drawW,
+          height: drawH,
+          ...(rotAngle ? { rotate: window.PDFLib.degrees(rotAngle) } : {})
+        });
         return [{ name: `${window.UI.stripExtension(files[0].name)}_signed.pdf`, bytes: await doc.save(), mime: 'application/pdf' }];
       }
 
@@ -663,17 +688,17 @@
         } else if (toolKey === 'word-to-pdf') {
           if (!window.mammoth) throw new Error('Word parser library is still loading.');
           const res = await window.mammoth.convertToHtml({ arrayBuffer: await file.arrayBuffer() });
-          const styled = `<style>body,div{font-family:Inter,Arial,sans-serif;font-size:13.5px;line-height:1.5;color:#111;}table{width:100%;border-collapse:collapse;margin:10px 0;}td,th{border:1px solid #cbd5e1;padding:6px;}img{max-width:100%;height:auto;}</style><div>${res.value}</div>`;
-          outputs.push({ name: `${base}.pdf`, bytes: await this.htmlToPdfBytes(styled), mime: 'application/pdf' });
+          const cleanBody = window.UI.sanitizeRichHtml(res.value || '', 'document');
+          outputs.push({ name: `${base}.pdf`, bytes: await this.htmlToPdfBytes(cleanBody, 'offscreen-word'), mime: 'application/pdf' });
         } else if (toolKey === 'excel-to-pdf') {
           if (!window.XLSX) throw new Error('Excel library is still loading.');
           const wb = window.XLSX.read(await file.arrayBuffer(), { type: 'array' });
           const htmlParts = wb.SheetNames.map((sn) => {
-            const tableHtml = window.XLSX.utils.sheet_to_html(wb.Sheets[sn]);
-            return `<h2 style="margin:18px 0 8px;font-size:18px;border-bottom:2px solid #111;padding-bottom:4px;">${window.UI.escapeHtml(sn)}</h2>${tableHtml}`;
+            const rawTableHtml = window.XLSX.utils.sheet_to_html(wb.Sheets[sn]);
+            const cleanTableHtml = window.UI.sanitizeRichHtml(rawTableHtml, 'document');
+            return `<h2>${window.UI.escapeHtml(sn)}</h2>${cleanTableHtml}`;
           });
-          const styled = `<style>table{width:100%;border-collapse:collapse;font-size:11px;margin-bottom:16px;}td,th{border:1px solid #cbd5e1;padding:5px 7px;text-align:left;}</style>${htmlParts.join('')}`;
-          outputs.push({ name: `${base}.pdf`, bytes: await this.htmlToPdfBytes(styled), mime: 'application/pdf' });
+          outputs.push({ name: `${base}.pdf`, bytes: await this.htmlToPdfBytes(htmlParts.join(''), 'offscreen-excel'), mime: 'application/pdf' });
         } else if (toolKey === 'ppt-to-pdf') {
           outputs.push({ name: `${base}.pdf`, bytes: await this.convertPptxToPdfBytes(file), mime: 'application/pdf' });
         } else if (toolKey === 'txt-to-pdf') {
@@ -682,26 +707,38 @@
           outputs.push({ name: `${base}.pdf`, bytes: await this.plainTextToPdfBytes(this.stripRtfToPlainText(await file.text())), mime: 'application/pdf' });
         } else if (toolKey === 'md-to-pdf') {
           const md = await file.text();
-          const html = window.marked ? window.marked.parse(md) : `<pre>${window.UI.escapeHtml(md)}</pre>`;
-          const styled = `<style>h1,h2,h3{margin:16px 0 8px;}pre,code{background:#f1f5f9;padding:3px 6px;border-radius:4px;font-family:monospace;font-size:12px;}pre{padding:12px;}table{width:100%;border-collapse:collapse;margin:10px 0;}th,td{border:1px solid #cbd5e1;padding:6px;}</style>${html}`;
-          outputs.push({ name: `${base}.pdf`, bytes: await this.htmlToPdfBytes(styled), mime: 'application/pdf' });
+          const rawHtml = window.marked ? window.marked.parse(md) : `<pre>${window.UI.escapeHtml(md)}</pre>`;
+          const cleanHtml = window.UI.sanitizeRichHtml(rawHtml, 'document');
+          outputs.push({ name: `${base}.pdf`, bytes: await this.htmlToPdfBytes(cleanHtml, 'offscreen-md'), mime: 'application/pdf' });
         } else if (toolKey === 'compress-pdf') {
           const level = opts.compressLevel || document.getElementById('optCompressLevel')?.value || 'balanced';
           outputs.push({ name: `${base}_compressed.pdf`, bytes: await this.compressPdfFile(file, level), mime: 'application/pdf' });
         } else if (toolKey === 'crop-pages') {
           const pct = opts.cropPercent;
-          const t = (pct !== undefined ? pct : parseFloat(document.getElementById('optCropTop')?.value) || 0) / 100;
-          const b = (pct !== undefined ? pct : parseFloat(document.getElementById('optCropBottom')?.value) || 0) / 100;
-          const l = (pct !== undefined ? pct : parseFloat(document.getElementById('optCropLeft')?.value) || 0) / 100;
-          const r = (pct !== undefined ? pct : parseFloat(document.getElementById('optCropRight')?.value) || 0) / 100;
+          const t = Math.max(0, Math.min(0.4, (pct !== undefined ? pct : parseFloat(document.getElementById('optCropTop')?.value) || 0) / 100));
+          const b = Math.max(0, Math.min(0.4, (pct !== undefined ? pct : parseFloat(document.getElementById('optCropBottom')?.value) || 0) / 100));
+          const l = Math.max(0, Math.min(0.4, (pct !== undefined ? pct : parseFloat(document.getElementById('optCropLeft')?.value) || 0) / 100));
+          const r = Math.max(0, Math.min(0.4, (pct !== undefined ? pct : parseFloat(document.getElementById('optCropRight')?.value) || 0) / 100));
           const doc = await window.PDFLib.PDFDocument.load(await file.arrayBuffer(), { ignoreEncryption: true });
           doc.getPages().forEach((pg) => {
-            const { width, height } = pg.getSize();
-            const nx = width * l, ny = height * b;
-            const nw = Math.max(36, width * (1 - l - r));
-            const nh = Math.max(36, height * (1 - t - b));
-            pg.setCropBox(nx, ny, nw, nh);
-            pg.setMediaBox(nx, ny, nw, nh);
+            const cropBox = pg.getCropBox() || pg.getMediaBox();
+            const rotAngle = ((pg.getRotation()?.angle || 0) % 360 + 360) % 360;
+            const vpW = rotAngle === 90 || rotAngle === 270 ? cropBox.height : cropBox.width;
+            const vpH = rotAngle === 90 || rotAngle === 270 ? cropBox.width : cropBox.height;
+            const wFrac = Math.max(0.1, 1 - l - r);
+            const hFrac = Math.max(0.1, 1 - t - b);
+            const mapped = window.PdfExporter.viewportToPdfRect(
+              l * vpW,
+              t * vpH,
+              wFrac * vpW,
+              hFrac * vpH,
+              cropBox,
+              rotAngle
+            );
+            const nw = Math.max(36, mapped.width);
+            const nh = Math.max(36, mapped.height);
+            pg.setCropBox(mapped.x, mapped.y, nw, nh);
+            pg.setMediaBox(mapped.x, mapped.y, nw, nh);
           });
           outputs.push({ name: `${base}_cropped.pdf`, bytes: await doc.save(), mime: 'application/pdf' });
         } else if (toolKey === 'add-watermark') {
@@ -713,14 +750,24 @@
           const c = window.UI.hexToRgb01(colorHex);
           const safeWm = window.PdfExporter.sanitizeWinAnsi(text);
           doc.getPages().forEach((pg) => {
-            const { width, height } = pg.getSize();
-            const fSize = Math.min(64, width * 0.1);
+            const cropBox = pg.getCropBox() || pg.getMediaBox();
+            const rotAngle = ((pg.getRotation()?.angle || 0) % 360 + 360) % 360;
+            const vpW = rotAngle === 90 || rotAngle === 270 ? cropBox.height : cropBox.width;
+            const vpH = rotAngle === 90 || rotAngle === 270 ? cropBox.width : cropBox.height;
+            const fSize = Math.min(64, vpW * 0.1);
             const drawLabel = window.PdfExporter.isWinAnsiSafe(safeWm) ? safeWm : 'CONFIDENTIAL';
             const tw = font.widthOfTextAtSize(drawLabel, fSize);
+            const vx = Math.max(20, (vpW - tw * 0.78) / 2);
+            const vy = vpH * 0.55;
+            const pt = window.PdfExporter.viewportToPdfPoint(vx, vy, cropBox, rotAngle);
             pg.drawText(drawLabel, {
-              x: Math.max(20, (width - tw * 0.78) / 2), y: height * 0.45,
-              size: fSize, font, color: window.PDFLib.rgb(c.r, c.g, c.b), opacity,
-              rotate: window.PDFLib.degrees(35)
+              x: pt.x,
+              y: pt.y,
+              size: fSize,
+              font,
+              color: window.PDFLib.rgb(c.r, c.g, c.b),
+              opacity,
+              rotate: window.PDFLib.degrees(rotAngle + 35)
             });
           });
           outputs.push({ name: `${base}_watermarked.pdf`, bytes: await doc.save(), mime: 'application/pdf' });
@@ -817,7 +864,9 @@
 
       const buildTextRun = (b) => {
         const halfPts = Math.max(12, Math.round((b.fontSize || 10.5) * 2));
-        const hexColor = (b.color || '#111111').replace('#', '').toUpperCase();
+        let rawHex = (b.color || '#111111').replace('#', '').toUpperCase();
+        if (rawHex.length === 3) rawHex = rawHex.split('').map((ch) => ch + ch).join('');
+        const hexColor = /^[0-9A-F]{6}$/.test(rawHex) ? rawHex : '111111';
         const fName = wordFontName(b.fontFamily);
         return `<w:r>
           <w:rPr>
@@ -944,17 +993,22 @@
           const fileName = `scan_p${p}.png`;
           const rId = `rId${relCounter++}`;
           zip.file(`word/media/${fileName}`, window.PdfExporter.dataUrlToUint8Array(canvas.toDataURL('image/png')));
+          canvas.width = 0;
+          canvas.height = 0;
           rels.push({
             id: rId,
             type: 'http://schemas.openxmlformats.org/officeDocument/2006/relationships/image',
             target: `media/${fileName}`
           });
-          const fitW = baseVp.width - 72;
+          const fitW = Math.max(72, baseVp.width - 72);
           const fitH = (baseVp.height / baseVp.width) * fitW;
           bodyXml += `<w:p>${buildInlineImgRun({ width: fitW, height: fitH, rId, fileName })}</w:p>`;
           if (p < doc.numPages) bodyXml += '<w:p><w:r><w:br w:type="page"/></w:r></w:p>';
           continue;
         }
+
+        canvas.width = 0;
+        canvas.height = 0;
 
         // Group items into horizontal bands (top-to-bottom)
         allItems.sort((a, b) => (Math.abs(a.y - b.y) > 2 ? a.y - b.y : a.x - b.x));
@@ -1291,9 +1345,11 @@
 
     buildRtfFromPages(pagesText) {
       const escRtf = (s) => {
+        const str = String(s || '');
         let out = '';
-        for (const ch of String(s || '')) {
-          const code = ch.charCodeAt(0);
+        for (let i = 0; i < str.length; i++) {
+          const ch = str[i];
+          const code = str.charCodeAt(i);
           if (ch === '\\') out += '\\\\';
           else if (ch === '{') out += '\\{';
           else if (ch === '}') out += '\\}';
@@ -1307,15 +1363,93 @@
     },
 
     stripRtfToPlainText(rtf) {
-      return String(rtf || '')
-        .replace(/\\par[d]?/g, '\n')
-        .replace(/\\tab/g, '\t')
-        .replace(/\\u(-?\d+)\?/g, (_, n) => String.fromCharCode(parseInt(n, 10) < 0 ? parseInt(n, 10) + 65536 : parseInt(n, 10)))
-        .replace(/\\'([0-9a-fA-F]{2})/g, (_, h) => String.fromCharCode(parseInt(h, 16)))
-        .replace(/\\[a-z]+-?\d* ?/gi, '')
-        .replace(/[{}]/g, '')
-        .replace(/\n{3,}/g, '\n\n')
-        .trim();
+      const str = String(rtf || '');
+      const skipGroups = new Set([
+        'fonttbl', 'colortbl', 'stylesheet', 'info', 'pict', 'object',
+        'header', 'footer', 'headerl', 'headerr', 'headerf',
+        'footerl', 'footerr', 'footerf', 'footnote', 'fldinst', 'themedata',
+        'colorschememapping', 'datastore', 'latentstyles'
+      ]);
+      const stack = [];
+      let out = '';
+      let i = 0;
+
+      const isSkipping = () => stack.some((s) => s.skip);
+
+      while (i < str.length) {
+        const ch = str[i];
+        if (ch === '{') {
+          let j = i + 1;
+          while (j < str.length && (str[j] === ' ' || str[j] === '\r' || str[j] === '\n')) j++;
+          let skip = false;
+          if (str.slice(j, j + 2) === '\\*') {
+            skip = true;
+          } else if (str[j] === '\\') {
+            const m = str.slice(j + 1, j + 32).match(/^([a-z]+)/i);
+            if (m && skipGroups.has(m[1].toLowerCase())) skip = true;
+          }
+          stack.push({ skip, uc: stack.length ? stack[stack.length - 1].uc : 1 });
+          i++;
+          continue;
+        }
+        if (ch === '}') {
+          stack.pop();
+          i++;
+          continue;
+        }
+        if (isSkipping()) {
+          i++;
+          continue;
+        }
+        if (ch === '\\') {
+          const next = str[i + 1];
+          if (next === '\\' || next === '{' || next === '}') {
+            out += next;
+            i += 2;
+            continue;
+          }
+          if (next === "'") {
+            const hex = str.slice(i + 2, i + 4);
+            if (/^[0-9a-fA-F]{2}$/.test(hex)) {
+              out += String.fromCharCode(parseInt(hex, 16));
+              i += 4;
+              continue;
+            }
+          }
+          if (next === '~') { out += ' '; i += 2; continue; }
+          if (next === '-') { i += 2; continue; }
+          if (next === '\r' || next === '\n') { out += '\n'; i += 2; continue; }
+
+          const ctrl = str.slice(i + 1, i + 40).match(/^([a-z]+)(-?\d+)? ?/i);
+          if (ctrl) {
+            const word = ctrl[1].toLowerCase();
+            const param = ctrl[2] ? parseInt(ctrl[2], 10) : null;
+            i += 1 + ctrl[0].length;
+            if (word === 'par' || word === 'line') out += '\n';
+            else if (word === 'tab') out += '\t';
+            else if (word === 'page') out += '\n\n';
+            else if (word === 'uc' && param !== null && stack.length) stack[stack.length - 1].uc = param;
+            else if (word === 'u' && param !== null) {
+              out += String.fromCharCode(param < 0 ? param + 65536 : param);
+              const ucCount = stack.length ? stack[stack.length - 1].uc : 1;
+              let skipped = 0;
+              while (skipped < ucCount && i < str.length && str[i] !== '{' && str[i] !== '}') {
+                i++;
+                skipped++;
+              }
+            }
+            continue;
+          }
+          i += 2;
+          continue;
+        }
+        if (ch !== '\r' && ch !== '\n') {
+          out += ch;
+        }
+        i++;
+      }
+
+      return out.replace(/\n{3,}/g, '\n\n').trim();
     },
 
     async renderPdfToImages(file, format = 'jpeg', scale = 2) {
@@ -1338,6 +1472,8 @@
           await page.render({ canvasContext: ctx, viewport: vp }).promise;
           const mime = format === 'png' ? 'image/png' : 'image/jpeg';
           blobs.push(await new Promise((resolve) => canvas.toBlob(resolve, mime, 0.92)));
+          canvas.width = 0;
+          canvas.height = 0;
         }
         return blobs;
       } finally {
@@ -1388,6 +1524,8 @@
             w: drawW,
             h: drawH
           });
+          canvas.width = 0;
+          canvas.height = 0;
         }
         return pptx.write({ outputType: 'blob' });
       } finally {
@@ -1414,7 +1552,9 @@
       for (let i = 0; i < slideNames.length; i++) {
         const xml = await zip.files[slideNames[i]].async('string');
         const dom = new DOMParser().parseFromString(xml, 'application/xml');
-        const texts = Array.from(dom.getElementsByTagName('a:t')).map((n) => n.textContent.trim()).filter(Boolean);
+        const nsNodes = Array.from(dom.getElementsByTagNameNS('http://schemas.openxmlformats.org/drawingml/2006/main', 't'));
+        const textNodes = nsNodes.length ? nsNodes : Array.from(dom.getElementsByTagName('a:t'));
+        const texts = textNodes.map((n) => (n.textContent || '').trim()).filter(Boolean);
 
         const page = pdfDoc.addPage([960, 540]);
         page.drawRectangle({ x: 0, y: 500, width: 960, height: 40, color: window.PDFLib.rgb(0.08, 0.08, 0.09) });
@@ -1487,25 +1627,48 @@
       const lines = [];
       let current = '';
       for (const w of String(text || '').split(/\s+/)) {
+        if (!w) continue;
         const test = current ? `${current} ${w}` : w;
-        if (font.widthOfTextAtSize(test, fontSize) > maxWidth && current) {
+        if (font.widthOfTextAtSize(test, fontSize) <= maxWidth) {
+          current = test;
+          continue;
+        }
+        if (current) {
           lines.push(current);
+          current = '';
+        }
+        if (font.widthOfTextAtSize(w, fontSize) <= maxWidth) {
           current = w;
-        } else current = test;
+        } else {
+          let chunk = '';
+          for (const ch of w) {
+            if (font.widthOfTextAtSize(chunk + ch, fontSize) > maxWidth && chunk) {
+              lines.push(chunk);
+              chunk = ch;
+            } else {
+              chunk += ch;
+            }
+          }
+          current = chunk;
+        }
       }
       if (current) lines.push(current);
       return lines;
     },
 
-    async htmlToPdfBytes(html) {
+    async htmlToPdfBytes(html, modeClass = 'offscreen-word') {
       const host = document.getElementById('offscreenRenderHost');
+      const safeHtml = window.UI?.sanitizeRichHtml
+        ? window.UI.sanitizeRichHtml(html || '', 'document')
+        : window.UI.escapeHtml(html || '');
       let canvas = null;
       let pageW = 595.28;
       let pageH = 841.89;
 
       try {
+        if (modeClass) host.classList.add(modeClass);
         host.style.width = '794px';
-        host.innerHTML = html;
+        host.innerHTML = safeHtml;
 
         const measuredWidth = Math.max(794, host.scrollWidth || 794);
         const isWide = measuredWidth > 794;
@@ -1518,16 +1681,19 @@
         const captureH = Math.max(100, host.scrollHeight || 100);
 
         canvas = await window.html2canvas(host, {
-          scale: captureW > 1400 ? 1.5 : 2,
+          scale: captureW > 1400 || captureH > 6000 ? 1.5 : 2,
           width: captureW,
           height: captureH,
           windowWidth: captureW,
           backgroundColor: '#ffffff',
-          useCORS: true
+          useCORS: false,
+          allowTaint: false,
+          logging: false
         });
       } finally {
         host.innerHTML = '';
         host.style.width = '';
+        if (modeClass) host.classList.remove(modeClass);
       }
 
       const pdfDoc = await window.PDFLib.PDFDocument.create();
@@ -1588,6 +1754,8 @@
           ctx.fillRect(0, 0, canvas.width, canvas.height);
           await page.render({ canvasContext: ctx, viewport: vp }).promise;
           const img = await outDoc.embedJpg(window.PdfExporter.dataUrlToUint8Array(canvas.toDataURL('image/jpeg', quality)));
+          canvas.width = 0;
+          canvas.height = 0;
           const outPage = outDoc.addPage([vp1.width, vp1.height]);
           outPage.drawImage(img, { x: 0, y: 0, width: vp1.width, height: vp1.height });
         }

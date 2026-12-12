@@ -207,7 +207,13 @@
           data: safeBytes.slice(0),
           cMapPacked: true
         });
-        const pdfJsDoc = await loadingTask.promise;
+        let pdfJsDoc;
+        try {
+          pdfJsDoc = await loadingTask.promise;
+        } catch (loadErr) {
+          try { await loadingTask.destroy(); } catch (_) {}
+          throw loadErr;
+        }
 
         window.AppState.pdfBytes = safeBytes;
         window.AppState.pdfJsDoc = pdfJsDoc;
@@ -217,7 +223,9 @@
         window.AppState.docId = existingDocId || window.UI.uid('doc');
 
         if (resetEdits) {
-          window.AppState.currentPage = 1;
+          window.AppState.currentPage = options.targetPage
+            ? Math.min(Math.max(1, options.targetPage), pdfJsDoc.numPages)
+            : 1;
           window.AppState.pageViewports = {};
           window.AppState.scannedTextByPage = {};
           window.AppState.docCanvasByPage = {};
@@ -1272,20 +1280,37 @@
       const w = Math.max(4, obj.width * zoom);
       const h = Math.max(4, obj.height * zoom);
       const sw = Math.max(1, (obj.strokeWidth || 3) * zoom);
-      const stroke = obj.strokeColor || '#DC2626';
-      const fill = obj.fillTransparent ? 'none' : obj.fillColor || 'none';
+      const stroke = window.UI.sanitizeHexColor(obj.strokeColor, '#DC2626');
+      const fill = obj.fillTransparent ? 'none' : window.UI.sanitizeHexColor(obj.fillColor, '#FFFFFF');
+      const safeId = String(obj.id || 'shape').replace(/[^A-Za-z0-9_-]/g, '');
 
       if (obj.shapeType === 'ellipse') {
-        return `<svg width="100%" height="100%" viewBox="0 0 ${w} ${h}" style="overflow:visible"><ellipse cx="${w / 2}" cy="${h / 2}" rx="${Math.max(1, w / 2 - sw)}" ry="${Math.max(1, h / 2 - sw)}" stroke="${stroke}" stroke-width="${sw}" fill="${fill}"/></svg>`;
+        return `<svg width="100%" height="100%" viewBox="0 0 ${w} ${h}" style="overflow:visible"><ellipse cx="${w / 2}" cy="${h / 2}" rx="${Math.max(1, w / 2 - sw / 2)}" ry="${Math.max(1, h / 2 - sw / 2)}" stroke="${stroke}" stroke-width="${sw}" fill="${fill}"/></svg>`;
       }
       if (obj.shapeType === 'line') {
-        return `<svg width="100%" height="100%" viewBox="0 0 ${w} ${h}" style="overflow:visible"><line x1="0" y1="${h}" x2="${w}" y2="0" stroke="${stroke}" stroke-width="${sw}" stroke-linecap="round"/></svg>`;
+        const x1 = (obj.x1Rel !== undefined ? obj.x1Rel : 0) * w;
+        const y1 = (obj.y1Rel !== undefined ? obj.y1Rel : 1) * h;
+        const x2 = (obj.x2Rel !== undefined ? obj.x2Rel : 1) * w;
+        const y2 = (obj.y2Rel !== undefined ? obj.y2Rel : 0) * h;
+        return `<svg width="100%" height="100%" viewBox="0 0 ${w} ${h}" style="overflow:visible"><line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="${stroke}" stroke-width="${sw}" stroke-linecap="round"/></svg>`;
       }
       if (obj.shapeType === 'arrow') {
-        const mid = `arr_${obj.id}`;
+        const mid = `arr_${safeId}`;
+        const x1 = (obj.x1Rel !== undefined ? obj.x1Rel : 0) * w;
+        const y1 = (obj.y1Rel !== undefined ? obj.y1Rel : 1) * h;
+        const x2 = (obj.x2Rel !== undefined ? obj.x2Rel : 1) * w;
+        const y2 = (obj.y2Rel !== undefined ? obj.y2Rel : 0) * h;
+        const dx = x2 - x1;
+        const dy = y2 - y1;
+        const len = Math.max(1, Math.hypot(dx, dy));
+        const pad = Math.min(4, len * 0.15);
+        const ax1 = x1 + (dx / len) * pad;
+        const ay1 = y1 + (dy / len) * pad;
+        const ax2 = x2 - (dx / len) * pad;
+        const ay2 = y2 - (dy / len) * pad;
         return `<svg width="100%" height="100%" viewBox="0 0 ${w} ${h}" style="overflow:visible">
           <defs><marker id="${mid}" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto"><path d="M0,0 L0,6 L9,3 z" fill="${stroke}"/></marker></defs>
-          <line x1="2" y1="${h - 2}" x2="${w - 4}" y2="4" stroke="${stroke}" stroke-width="${sw}" stroke-linecap="round" marker-end="url(#${mid})"/>
+          <line x1="${ax1}" y1="${ay1}" x2="${ax2}" y2="${ay2}" stroke="${stroke}" stroke-width="${sw}" stroke-linecap="round" marker-end="url(#${mid})"/>
         </svg>`;
       }
       return `<svg width="100%" height="100%" viewBox="0 0 ${w} ${h}" style="overflow:visible"><rect x="${sw / 2}" y="${sw / 2}" width="${Math.max(1, w - sw)}" height="${Math.max(1, h - sw)}" stroke="${stroke}" stroke-width="${sw}" fill="${fill}"/></svg>`;
@@ -1297,10 +1322,11 @@
       const w = Math.max(4, obj.width * zoom);
       const h = Math.max(4, obj.height * zoom);
       const sw = Math.max(1, (obj.strokeWidth || 3) * zoom);
+      const stroke = window.UI.sanitizeHexColor(obj.strokeColor, '#DC2626');
       const d = pts
         .map((p, i) => `${i === 0 ? 'M' : 'L'} ${((p.x - obj.x) * zoom).toFixed(1)} ${((p.y - obj.y) * zoom).toFixed(1)}`)
         .join(' ');
-      return `<svg width="100%" height="100%" viewBox="0 0 ${w} ${h}" style="overflow:visible"><path d="${d}" fill="none" stroke="${obj.strokeColor || '#DC2626'}" stroke-width="${sw}" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+      return `<svg width="100%" height="100%" viewBox="0 0 ${w} ${h}" style="overflow:visible"><path d="${d}" fill="none" stroke="${stroke}" stroke-width="${sw}" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
     },
 
     attachObjectInteraction(el, resizeHandle, obj, pageNum) {
@@ -1460,23 +1486,42 @@
 
     applyInlinePatchToRange(container, range, patch) {
       const sel = window.getSelection();
-      container.focus({ preventScroll: true });
-      sel.removeAllRanges();
-      sel.addRange(range);
-
-      try {
-        document.execCommand('styleWithCSS', false, true);
-      } catch (_) {}
-
       const zoom = window.AppState.zoom;
 
-      if (patch.bold !== undefined) {
-        document.execCommand('bold', false, null);
-      } else if (patch.italic !== undefined) {
-        document.execCommand('italic', false, null);
+      if (patch.bold !== undefined || patch.italic !== undefined) {
+        container.focus({ preventScroll: true });
+        sel.removeAllRanges();
+        sel.addRange(range);
+        try { document.execCommand('styleWithCSS', false, true); } catch (_) {}
+        document.execCommand(patch.bold !== undefined ? 'bold' : 'italic', false, null);
       } else if (patch.color) {
-        document.execCommand('foreColor', false, patch.color);
+        const span = document.createElement('span');
+        span.style.color = window.UI.sanitizeHexColor(patch.color, '#111111');
+        const frag = range.extractContents();
+        frag.querySelectorAll?.('[style], font[color]').forEach((child) => {
+          if (child.style) child.style.removeProperty('color');
+          if (child.tagName.toLowerCase() === 'font') child.removeAttribute('color');
+        });
+        span.appendChild(frag);
+        range.insertNode(span);
+        const newRange = document.createRange();
+        newRange.selectNodeContents(span);
+        if (document.activeElement?.id !== 'propColor') {
+          sel.removeAllRanges();
+          sel.addRange(newRange);
+        } else {
+          this.savedSelection = {
+            ...(this.savedSelection || {}),
+            container,
+            range: newRange,
+            timestamp: Date.now()
+          };
+          return;
+        }
       } else if (patch.fontSize) {
+        container.focus({ preventScroll: true });
+        sel.removeAllRanges();
+        sel.addRange(range);
         const span = document.createElement('span');
         span.dataset.pdfFontSize = String(patch.fontSize);
         span.style.fontSize = `${patch.fontSize * zoom}px`;
@@ -1492,6 +1537,9 @@
         sel.removeAllRanges();
         sel.addRange(newRange);
       } else if (patch.fontFamily) {
+        container.focus({ preventScroll: true });
+        sel.removeAllRanges();
+        sel.addRange(range);
         const span = document.createElement('span');
         span.dataset.pdfFontFamily = patch.fontFamily;
         span.style.fontFamily = this.cssFontForFamily(patch.fontFamily);

@@ -28,6 +28,7 @@ A 100% client-side, zero-build, offline-first PDF editor, converter, and documen
 ├── manifest.json
 ├── sw.js
 ├── vercel.json
+├── version.json
 ├── css/
 │   └── styles.css
 ├── icons/
@@ -37,6 +38,7 @@ A 100% client-side, zero-build, offline-first PDF editor, converter, and documen
 │   ├── icon-maskable-192.png
 │   └── icon-maskable-512.png
 └── js/
+    ├── pwa-boot.js
     ├── config.js
     ├── editor-core.js
     ├── editor-tools.js

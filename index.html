@@ -16,15 +16,8 @@
   <link rel="icon" type="image/png" sizes="512x512" href="/icons/icon-512.png" />
   <link rel="apple-touch-icon" sizes="180x180" href="/icons/apple-touch-icon.png" />
 
-  <!-- Capture beforeinstallprompt early before deferred scripts finish executing -->
-  <script>
-    window.__deferredPwaPrompt = null;
-    window.addEventListener('beforeinstallprompt', function (e) {
-      e.preventDefault();
-      window.__deferredPwaPrompt = e;
-      window.dispatchEvent(new CustomEvent('pwa-prompt-ready'));
-    });
-  </script>
+  <!-- Early non-deferred boot: theme, beforeinstallprompt capture, and splash fail-safe -->
+  <script src="/js/pwa-boot.js"></script>
 
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -33,17 +26,26 @@
   <link rel="stylesheet" href="/css/styles.css" />
 
   <!-- Client-Side Engines (Pre-cached offline by Service Worker) -->
-  <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js" defer></script>
-  <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf-lib/1.17.1/pdf-lib.min.js" defer></script>
-  <script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js" defer></script>
-  <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js" defer></script>
-  <script src="https://cdnjs.cloudflare.com/ajax/libs/mammoth/1.6.0/mammoth.browser.min.js" defer></script>
-  <script src="https://cdnjs.cloudflare.com/ajax/libs/marked/11.1.1/marked.min.js" defer></script>
-  <script src="https://cdn.jsdelivr.net/npm/pptxgenjs@3.12.0/dist/pptxgen.bundle.js" defer></script>
-  <script src="https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js" defer></script>
-  <script src="https://cdn.jsdelivr.net/npm/lucide@0.344.0/dist/umd/lucide.min.js" defer></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js" crossorigin="anonymous" defer></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf-lib/1.17.1/pdf-lib.min.js" crossorigin="anonymous" defer></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js" crossorigin="anonymous" defer></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js" crossorigin="anonymous" defer></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/mammoth/1.6.0/mammoth.browser.min.js" crossorigin="anonymous" defer></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/marked/11.1.1/marked.min.js" crossorigin="anonymous" defer></script>
+  <script src="https://cdn.jsdelivr.net/npm/pptxgenjs@3.12.0/dist/pptxgen.bundle.js" crossorigin="anonymous" defer></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js" crossorigin="anonymous" defer></script>
+  <script src="https://cdn.jsdelivr.net/npm/lucide@0.344.0/dist/umd/lucide.min.js" crossorigin="anonymous" defer></script>
 </head>
 <body>
+  <!-- ==================== NON-DEADLOCKING BOOT SPLASH OVERLAY ==================== -->
+  <div class="boot-splash" id="bootSplash" role="status" aria-live="polite">
+    <div class="boot-splash-card">
+      <div class="boot-splash-logo">P.</div>
+      <div class="boot-splash-title">PDF Editor <span class="brand-ext">.studio</span></div>
+      <div class="boot-splash-bar"><div class="boot-splash-progress"></div></div>
+      <p class="boot-splash-text" id="bootSplashText">Loading offline workspace...</p>
+    </div>
+  </div>
   <!-- ==================== TOP STUDIO HEADER ==================== -->
   <header class="studio-header" id="studioHeader">
     <div class="header-left">
@@ -651,6 +653,30 @@
             </div>
           </div>
 
+          <div class="studio-card settings-card" id="settingsUpdatesCard">
+            <h3><i data-lucide="refresh-cw"></i> Updates</h3>
+            <div class="setting-row">
+              <div>
+                <div class="setting-title-row">
+                  <strong>Auto-Updates</strong>
+                  <span class="status-pill-on" id="autoUpdateStatusPill">Always On</span>
+                </div>
+                <p>Updates apply automatically whenever connected to a stable internet connection (locked on to keep converters &amp; security current).</p>
+              </div>
+              <label class="switch switch-locked" title="Auto-Updates are Always On">
+                <input type="checkbox" id="settingAutoUpdates" checked disabled aria-disabled="true" />
+                <span class="slider"></span>
+              </label>
+            </div>
+            <div class="setting-row setting-row-clickable" id="updatesInfoRow" role="button" tabindex="0">
+              <div>
+                <strong>App Updates &amp; Version Info</strong>
+                <p id="settingsVersionSummary">Installed v3.2.0 (Build 20261212.1) • Check release notes, offline cache &amp; force update</p>
+              </div>
+              <button type="button" class="btn-outline btn-sm" id="btnOpenUpdatesModal">Version &amp; Update</button>
+            </div>
+          </div>
+
           <div class="studio-card settings-card">
             <h3><i data-lucide="sparkles"></i> AI Assistant Configuration</h3>
             <div class="setting-row-col">
@@ -662,6 +688,7 @@
               <div class="inline-form">
                 <input type="password" id="settingGeminiKey" class="text-input" placeholder="AIza... (optional for conversational cloud AI)" />
                 <button class="btn-primary btn-sm" id="btnSaveApiKey">Save Key</button>
+                <button type="button" class="btn-outline btn-sm" id="btnClearApiKey">Clear Key</button>
               </div>
               <label class="field-label" for="settingGeminiModel">Gemini Model</label>
               <select id="settingGeminiModel" class="prop-select" style="max-width:320px;">
@@ -677,12 +704,64 @@
     </section>
   </main>
 
+  <!-- ==================== APP UPDATES & VERSION INFO MODAL ==================== -->
+  <div class="modal-backdrop hidden" id="updatesModal" role="dialog" aria-modal="true" aria-labelledby="updatesModalTitle">
+    <div class="modal-card modal-sm updates-modal-card">
+      <div class="modal-header">
+        <div class="modal-header-text">
+          <h2 id="updatesModalTitle">App Updates &amp; Version Info</h2>
+          <p>Automatic updates are always enabled on stable connections.</p>
+        </div>
+        <button class="prop-btn" id="btnCloseUpdatesModal" aria-label="Close">
+          <i data-lucide="x"></i>
+        </button>
+      </div>
+
+      <div class="modal-body updates-modal-body">
+        <div class="updates-info-grid">
+          <div class="updates-info-row">
+            <span class="updates-info-label">Installed Version</span>
+            <strong class="updates-info-val" id="updInstalledVersion">v3.2.0 (Build 20261212.1)</strong>
+          </div>
+          <div class="updates-info-row">
+            <span class="updates-info-label">Latest Server Version</span>
+            <strong class="updates-info-val" id="updServerVersion">Checking...</strong>
+          </div>
+          <div class="updates-info-row">
+            <span class="updates-info-label">Last Checked</span>
+            <span class="updates-info-val" id="updLastChecked">Not checked yet</span>
+          </div>
+          <div class="updates-info-row">
+            <span class="updates-info-label">Service Worker &amp; Offline Cache</span>
+            <span class="updates-info-val" id="updCacheStatus">Inspecting cache...</span>
+          </div>
+        </div>
+
+        <div class="updates-notes-box">
+          <span class="updates-info-label">Release Notes</span>
+          <p id="updReleaseNotes">Loading release notes...</p>
+        </div>
+
+        <p class="install-status-note hidden" id="updStatusBanner"></p>
+      </div>
+
+      <div class="modal-footer updates-modal-footer">
+        <button type="button" class="btn-outline btn-sm" id="btnCheckUpdatesNow">Check Now</button>
+        <button type="button" class="btn-primary btn-sm" id="btnForceUpdateNow">Force Update Now</button>
+        <button type="button" class="btn-outline btn-sm" id="btnFooterCloseUpdatesModal">Close</button>
+      </div>
+    </div>
+  </div>
+
   <!-- ==================== INSTALL DEDICATED WEBAPP MODAL ==================== -->
   <div class="modal-backdrop hidden" id="installAppModal" role="dialog" aria-modal="true" aria-labelledby="installModalTitle">
     <div class="modal-card modal-sm install-modal-card">
       <div class="modal-header install-modal-header">
         <div class="modal-header-text">
-          <h2 id="installModalTitle">Install PDF Editor App</h2>
+          <div class="install-title-row">
+            <h2 id="installModalTitle">Install PDF Editor App</h2>
+            <span class="status-pill-neutral hidden" id="installReadyBadge">Checking...</span>
+          </div>
         </div>
         <button class="prop-btn" id="btnCloseInstallModal" aria-label="Close">
           <i data-lucide="x"></i>
@@ -691,7 +770,7 @@
 
       <div class="modal-body install-modal-body">
         <p class="install-lead">
-          Install PDF Editor Studio directly on your device for full-screen immersion, offline-ready app shell, and 100% local PDF editing &amp; conversions.
+          Install PDF Editor Studio as a standalone WebAPK on your device for full-screen immersion, offline-ready app shell, and 100% local PDF editing &amp; conversions.
         </p>
 
         <button type="button" class="btn-install-onetap" id="btnModalOneTapInstall">
@@ -699,10 +778,17 @@
         </button>
         <p class="install-status-note hidden" id="installStatusNote"></p>
 
+        <div class="install-selfcheck-box" id="installSelfCheckBox">
+          <div class="install-selfcheck-title">Live WebAPK Readiness Check</div>
+          <div class="install-selfcheck-list" id="installSelfCheckList">
+            <span class="check-item">Running diagnostics...</span>
+          </div>
+        </div>
+
         <div class="install-guide-list">
           <div class="install-guide-card" data-os-card="android">
             <strong>Android (Chrome / Edge / Brave)</strong>
-            <p>Tap the <strong>⋮</strong> menu &rarr; <strong>Add to Home screen</strong> &rarr; <strong>Install</strong> (or <strong>Install app</strong>).</p>
+            <p>Tap the <strong>⋮</strong> menu &rarr; <strong>Install app</strong> (or <strong>Add to Home screen &rarr; Install</strong>). Always choose <strong>Install</strong>, not Create shortcut.</p>
           </div>
 
           <div class="install-guide-card" data-os-card="ios">
@@ -866,6 +952,15 @@
         <i data-lucide="send"></i>
       </button>
     </form>
+  </div>
+
+  <!-- ==================== NON-INTRUSIVE RUNTIME UPDATE BANNER ==================== -->
+  <div class="runtime-update-banner hidden" id="runtimeUpdateBanner" role="status" aria-live="polite">
+    <span id="runtimeUpdateBannerText">Update Ready — Reload When Saved</span>
+    <div class="runtime-update-actions">
+      <button type="button" class="btn-primary btn-sm" id="btnApplyRuntimeUpdate">Reload</button>
+      <button type="button" class="icon-btn-dark icon-btn-xs" id="btnDismissRuntimeUpdate" aria-label="Dismiss">×</button>
+    </div>
   </div>
 
   <!-- ==================== GLOBAL LOADING OVERLAY & TOASTS ==================== -->

@@ -358,7 +358,8 @@
 
       const { rgb, degrees } = window.PDFLib;
       const pdfDoc = await window.PDFLib.PDFDocument.load(window.AppState.pdfBytes, {
-        ignoreEncryption: true
+        ignoreEncryption: true,
+        updateMetadata: !options.stripMetadata
       });
       const fonts = await this.getStandardFonts(pdfDoc);
       const pages = pdfDoc.getPages();
@@ -542,8 +543,12 @@
                 borderColor: rgb(sc.r, sc.g, sc.b), borderWidth: sw, ...fillOpt
               });
             } else if (obj.shapeType === 'line' || obj.shapeType === 'arrow') {
-              const p1 = this.viewportToPdfPoint(obj.x, obj.y + obj.height, cropBox, rotAngle);
-              const p2 = this.viewportToPdfPoint(obj.x + obj.width, obj.y, cropBox, rotAngle);
+              const x1r = obj.x1Rel !== undefined ? obj.x1Rel : 0;
+              const y1r = obj.y1Rel !== undefined ? obj.y1Rel : 1;
+              const x2r = obj.x2Rel !== undefined ? obj.x2Rel : 1;
+              const y2r = obj.y2Rel !== undefined ? obj.y2Rel : 0;
+              const p1 = this.viewportToPdfPoint(obj.x + obj.width * x1r, obj.y + obj.height * y1r, cropBox, rotAngle);
+              const p2 = this.viewportToPdfPoint(obj.x + obj.width * x2r, obj.y + obj.height * y2r, cropBox, rotAngle);
               page.drawLine({ start: p1, end: p2, thickness: sw, color: rgb(sc.r, sc.g, sc.b) });
               if (obj.shapeType === 'arrow') {
                 const angle = Math.atan2(p2.y - p1.y, p2.x - p1.x);
@@ -630,12 +635,14 @@
       }
 
       if (options.stripMetadata) {
-        pdfDoc.setTitle('');
-        pdfDoc.setAuthor('');
-        pdfDoc.setSubject('');
-        pdfDoc.setKeywords([]);
-        pdfDoc.setProducer('PDF Editor Studio');
-        pdfDoc.setCreator('');
+        const { PDFName } = window.PDFLib;
+        try {
+          const info = pdfDoc.getInfoDict();
+          ['Title', 'Author', 'Subject', 'Keywords', 'Creator', 'Producer', 'CreationDate', 'ModDate'].forEach((k) => {
+            info.delete(PDFName.of(k));
+          });
+          pdfDoc.catalog.delete(PDFName.of('Metadata'));
+        } catch (_) {}
       }
 
       return pdfDoc.save({ useObjectStreams: true });

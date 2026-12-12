@@ -1,9 +1,15 @@
 /* ==========================================================================
-   PDF Editor Studio v3.1 — Core Config, State, Sanitization, AssetStore & Vault
+   PDF Editor Studio v3.2 — Core Config, State, Sanitization, AssetStore & Vault
    ========================================================================== */
 
 (function () {
   'use strict';
+
+  window.APP_VERSION = '3.2.0';
+  window.APP_BUILD = '20261212.1';
+  window.APP_RELEASED_AT = '2026-12-12';
+  window.APP_UPDATE_NOTES =
+    'Auto-update engine, WebAPK install verification, security hardening, and full 23-tool audit fixes.';
 
   function readStorage(key, fallback) {
     try {
@@ -44,6 +50,7 @@
     structuralUndoStack: [],
     maxStructuralHistory: 5,
     dirty: false,
+    allowUnloadForUpdate: false,
     cropActive: false,
     deferredInstallPrompt: null,
     settings: {
@@ -136,8 +143,39 @@
       return `${(bytes / Math.pow(1024, i)).toFixed(i === 0 ? 0 : 1)} ${units[i]}`;
     },
 
+    sanitizeArchiveName(name, fallback = 'document') {
+      let clean = String(name || '')
+        .replace(/[\x00-\x1f\x7f]/g, '')
+        .replace(/\\/g, '/');
+
+      // Strip path traversal segments & leading slashes
+      const parts = clean
+        .split('/')
+        .map((seg) => seg.trim())
+        .filter((seg) => seg && seg !== '.' && seg !== '..');
+      clean = parts.length ? parts[parts.length - 1] : '';
+
+      clean = clean
+        .replace(/\.\.+/g, '.')
+        .replace(/[<>:"/\\|?*]+/g, '_')
+        .replace(/^\.+/, '')
+        .trim();
+
+      if (!clean) clean = fallback;
+      if (clean.length > 160) {
+        const dot = clean.lastIndexOf('.');
+        if (dot > 0 && clean.length - dot <= 16) {
+          const ext = clean.slice(dot);
+          clean = clean.slice(0, 160 - ext.length) + ext;
+        } else {
+          clean = clean.slice(0, 160);
+        }
+      }
+      return clean;
+    },
+
     ensurePdfExtension(name) {
-      const clean = (name || 'Untitled').trim().replace(/[<>:"/\\|?*]+/g, '_');
+      const clean = this.sanitizeArchiveName(name, 'Untitled.pdf');
       return clean.toLowerCase().endsWith('.pdf') ? clean : `${clean}.pdf`;
     },
 
@@ -146,10 +184,11 @@
     },
 
     downloadBlob(blob, filename) {
+      const safeName = this.sanitizeArchiveName(filename, 'download');
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = filename;
+      a.download = safeName;
       document.body.appendChild(a);
       a.click();
       setTimeout(() => {
@@ -179,6 +218,18 @@
       );
     },
 
+    sanitizeHexColor(hex, fallback = '#DC2626') {
+      const s = String(hex || '').trim();
+      if (/^#[0-9a-fA-F]{3}$|^#[0-9a-fA-F]{6}$/.test(s)) return s;
+      return fallback;
+    },
+
+    isValidSignatureDataUrl(url) {
+      if (typeof url !== 'string') return false;
+      const trimmed = url.trim();
+      return /^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/i.test(trimmed);
+    },
+
     escapeHtml(str) {
       return String(str || '')
         .replace(/&/g, '&amp;')
@@ -188,18 +239,46 @@
         .replace(/'/g, '&#39;');
     },
 
-    sanitizeRichHtml(html) {
+    sanitizeRichHtml(html, mode = 'editor') {
       if (html === null || html === undefined || html === '') return '';
       const str = String(html);
-      const ALLOWED_TAGS = new Set(['b', 'strong', 'i', 'em', 'u', 'br', 'div', 'p', 'span', 'font']);
+      const isDocMode = mode === 'document' || mode === 'converter';
+
+      const ALLOWED_TAGS = isDocMode
+        ? new Set([
+            'h1', 'h2', 'h3', 'h4', 'h5', 'h6',
+            'p', 'div', 'span', 'br', 'hr',
+            'b', 'strong', 'i', 'em', 'u', 's', 'del', 'ins', 'sub', 'sup',
+            'blockquote', 'pre', 'code',
+            'ul', 'ol', 'li',
+            'table', 'thead', 'tbody', 'tfoot', 'tr', 'th', 'td', 'caption', 'colgroup', 'col',
+            'a', 'img', 'font'
+          ])
+        : new Set(['b', 'strong', 'i', 'em', 'u', 'br', 'div', 'p', 'span', 'font']);
+
       const DROP_TAGS = new Set([
         'script', 'style', 'iframe', 'object', 'embed', 'noscript',
-        'template', 'svg', 'math', 'meta', 'link', 'base', 'textarea', 'title'
+        'template', 'svg', 'math', 'form', 'input', 'button', 'select',
+        'textarea', 'meta', 'link', 'base', 'title', 'audio', 'video',
+        'source', 'track', 'applet', 'frame', 'frameset'
       ]);
-      const ALLOWED_CSS = ['font-weight', 'font-style', 'color', 'font-size', 'font-family', 'text-align'];
-      const UNSAFE_CSS = /url\s*\(|expression\s*\(|javascript:|@import|[<>]/i;
 
-      const parsed = new DOMParser().parseFromString(str, 'text/html');
+      const ALLOWED_CSS = isDocMode
+        ? [
+            'font-weight', 'font-style', 'text-decoration', 'text-align', 'vertical-align',
+            'color', 'background-color', 'font-size', 'font-family',
+            'margin', 'margin-top', 'margin-bottom', 'margin-left', 'margin-right',
+            'padding', 'padding-top', 'padding-bottom', 'padding-left', 'padding-right',
+            'border', 'border-collapse', 'width', 'max-width', 'height', 'line-height',
+            'white-space', 'list-style-type'
+          ]
+        : ['font-weight', 'font-style', 'color', 'font-size', 'font-family', 'text-align'];
+
+      const UNSAFE_CSS = /url\s*\(|expression\s*\(|javascript:|vbscript:|@import|behavior:|-moz-binding|[<>]/i;
+      const SAFE_IMG_DATA_URL = /^data:image\/(?:png|jpeg|jpg|webp|gif|bmp);base64,[A-Za-z0-9+/=\s]+$/i;
+
+      const parsed = document.implementation.createHTMLDocument('');
+      parsed.body.innerHTML = str;
       const cleanRoot = document.createElement('div');
 
       const walk = (srcNode, destParent) => {
@@ -218,8 +297,26 @@
             continue;
           }
 
+          if (tag === 'img') {
+            const rawSrc = (child.getAttribute('src') || '').trim();
+            if (!SAFE_IMG_DATA_URL.test(rawSrc)) {
+              // Strictly drop remote http(s):, javascript:, vbscript:, and SVG data URIs
+              continue;
+            }
+            const imgEl = document.createElement('img');
+            imgEl.setAttribute('src', rawSrc.replace(/\s+/g, ''));
+            const alt = child.getAttribute('alt');
+            if (alt) imgEl.setAttribute('alt', String(alt).slice(0, 200));
+            const w = parseInt(child.getAttribute('width') || '', 10);
+            const h = parseInt(child.getAttribute('height') || '', 10);
+            if (Number.isFinite(w) && w > 0 && w <= 4000) imgEl.setAttribute('width', String(w));
+            if (Number.isFinite(h) && h > 0 && h <= 4000) imgEl.setAttribute('height', String(h));
+            destParent.appendChild(imgEl);
+            continue;
+          }
+
           const cleanEl = document.createElement(tag);
-          if (tag === 'br') {
+          if (tag === 'br' || tag === 'hr') {
             destParent.appendChild(cleanEl);
             continue;
           }
@@ -230,6 +327,26 @@
               if (val && !UNSAFE_CSS.test(val)) {
                 cleanEl.style.setProperty(prop, val);
               }
+            }
+          }
+
+          if (isDocMode) {
+            if (tag === 'td' || tag === 'th') {
+              const cs = parseInt(child.getAttribute('colspan') || '', 10);
+              const rs = parseInt(child.getAttribute('rowspan') || '', 10);
+              if (Number.isFinite(cs) && cs > 1 && cs <= 100) cleanEl.setAttribute('colspan', String(cs));
+              if (Number.isFinite(rs) && rs > 1 && rs <= 100) cleanEl.setAttribute('rowspan', String(rs));
+            }
+            if (tag === 'a') {
+              const href = (child.getAttribute('href') || '').trim();
+              if (/^(?:https?:\/\/|mailto:|#)/i.test(href)) {
+                cleanEl.setAttribute('href', href);
+                cleanEl.setAttribute('rel', 'noopener noreferrer');
+              }
+            }
+            const alignAttr = (child.getAttribute('align') || '').trim().toLowerCase();
+            if (['left', 'center', 'right', 'justify'].includes(alignAttr)) {
+              cleanEl.style.textAlign = alignAttr;
             }
           }
 
@@ -269,6 +386,10 @@
   };
 
   window.Validator = {
+    MAX_ARCHIVE_BYTES: 150 * 1024 * 1024,
+    MAX_ARCHIVE_UNCOMPRESSED: 250 * 1024 * 1024,
+    MAX_ARCHIVE_ENTRIES: 5000,
+
     async readHeader(file, length = 16) {
       const slice = file.slice(0, length);
       return new Uint8Array(await slice.arrayBuffer());
@@ -280,6 +401,107 @@
         if (bytes[i] !== sig[i]) return false;
       }
       return true;
+    },
+
+    async inspectOpenXmlArchive(file, kind) {
+      if (file.size > this.MAX_ARCHIVE_BYTES) {
+        return { valid: false, error: `"${file.name}" exceeds the 150 MB Office file size limit.` };
+      }
+
+      const tailLen = Math.min(file.size, 65557);
+      const tailBytes = new Uint8Array(await file.slice(file.size - tailLen, file.size).arrayBuffer());
+      const tailView = new DataView(tailBytes.buffer, tailBytes.byteOffset, tailBytes.byteLength);
+
+      let eocdOffset = -1;
+      for (let i = tailBytes.length - 22; i >= 0; i--) {
+        if (
+          tailBytes[i] === 0x50 &&
+          tailBytes[i + 1] === 0x4b &&
+          tailBytes[i + 2] === 0x05 &&
+          tailBytes[i + 3] === 0x06
+        ) {
+          const commentLen = tailView.getUint16(i + 20, true);
+          if (i + 22 + commentLen === tailBytes.length) {
+            eocdOffset = i;
+            break;
+          }
+        }
+      }
+
+      if (eocdOffset === -1) {
+        return { valid: false, error: `"${file.name}" is corrupted or not a valid ZIP-based Office file.` };
+      }
+
+      const entryCount = tailView.getUint16(eocdOffset + 10, true);
+      const cdSize = tailView.getUint32(eocdOffset + 12, true);
+      const cdOffset = tailView.getUint32(eocdOffset + 16, true);
+
+      if (entryCount > this.MAX_ARCHIVE_ENTRIES) {
+        return { valid: false, error: `"${file.name}" contains too many archive entries (suspected Zip Bomb).` };
+      }
+
+      if (entryCount !== 0xffff && cdOffset !== 0xffffffff) {
+        if (cdOffset + cdSize > file.size || cdSize > 32 * 1024 * 1024) {
+          return { valid: false, error: `"${file.name}" has an invalid or oversized ZIP directory.` };
+        }
+
+        const cdBytes = new Uint8Array(await file.slice(cdOffset, cdOffset + cdSize).arrayBuffer());
+        const cdView = new DataView(cdBytes.buffer, cdBytes.byteOffset, cdBytes.byteLength);
+        const decoder = new TextDecoder('utf-8', { fatal: false });
+
+        let pos = 0;
+        let totalUncompressed = 0;
+        let hasExpected = false;
+
+        for (let idx = 0; idx < entryCount && pos + 46 <= cdBytes.length; idx++) {
+          if (cdView.getUint32(pos, true) !== 0x02014b50) {
+            return { valid: false, error: `"${file.name}" has a malformed archive header.` };
+          }
+          const compressedSize = cdView.getUint32(pos + 20, true);
+          const uncompressedSize = cdView.getUint32(pos + 24, true);
+          const nameLen = cdView.getUint16(pos + 28, true);
+          const extraLen = cdView.getUint16(pos + 30, true);
+          const commentLen = cdView.getUint16(pos + 32, true);
+
+          if (pos + 46 + nameLen > cdBytes.length) break;
+          const entryName = decoder.decode(cdBytes.subarray(pos + 46, pos + 46 + nameLen));
+          const low = entryName.toLowerCase();
+
+          if (
+            entryName.includes('..') ||
+            entryName.startsWith('/') ||
+            entryName.startsWith('\\') ||
+            entryName.includes('\0')
+          ) {
+            return { valid: false, error: `"${file.name}" contains an unsafe archive path.` };
+          }
+
+          totalUncompressed += uncompressedSize;
+          if (
+            totalUncompressed > this.MAX_ARCHIVE_UNCOMPRESSED ||
+            (uncompressedSize > 20 * 1024 * 1024 && compressedSize > 0 && uncompressedSize / compressedSize > 120)
+          ) {
+            return {
+              valid: false,
+              error: `"${file.name}" exceeded safe uncompressed limits (suspected Zip Bomb).`
+            };
+          }
+
+          if (kind === 'word' && low === 'word/document.xml') hasExpected = true;
+          else if (kind === 'excel' && low.startsWith('xl/')) hasExpected = true;
+          else if (kind === 'ppt' && low.startsWith('ppt/')) hasExpected = true;
+
+          pos += 46 + nameLen + extraLen + commentLen;
+        }
+
+        if (!hasExpected) {
+          const expectedLabel =
+            kind === 'word' ? 'Word (word/document.xml)' : kind === 'excel' ? 'Excel (xl/)' : 'PowerPoint (ppt/)';
+          return { valid: false, error: `"${file.name}" is missing expected ${expectedLabel} contents.` };
+        }
+      }
+
+      return { valid: true };
     },
 
     async validateFile(file, expectedType) {
@@ -313,15 +535,21 @@
         if (ext !== 'docx' || !this.startsWithBytes(header, [0x50, 0x4b, 0x03, 0x04])) {
           return { valid: false, error: `Invalid file "${file.name}". Please upload a valid Word (.docx) document.` };
         }
-        return { valid: true };
+        return this.inspectOpenXmlArchive(file, 'word');
       }
 
       if (expectedType === 'excel') {
         if (!['xlsx', 'xls', 'csv'].includes(ext)) {
           return { valid: false, error: `Invalid file "${file.name}". Allowed: .xlsx, .xls, .csv.` };
         }
-        if (ext === 'xlsx' && !this.startsWithBytes(header, [0x50, 0x4b, 0x03, 0x04])) {
-          return { valid: false, error: `"${file.name}" has an invalid .xlsx signature.` };
+        if (ext === 'xlsx') {
+          if (!this.startsWithBytes(header, [0x50, 0x4b, 0x03, 0x04])) {
+            return { valid: false, error: `"${file.name}" has an invalid .xlsx signature.` };
+          }
+          return this.inspectOpenXmlArchive(file, 'excel');
+        }
+        if (ext === 'xls' && !this.startsWithBytes(header, [0xd0, 0xcf, 0x11, 0xe0])) {
+          return { valid: false, error: `"${file.name}" has an invalid legacy .xls signature.` };
         }
         return { valid: true };
       }
@@ -330,7 +558,7 @@
         if (ext !== 'pptx' || !this.startsWithBytes(header, [0x50, 0x4b, 0x03, 0x04])) {
           return { valid: false, error: `Invalid file "${file.name}". Please upload a valid PowerPoint (.pptx) file.` };
         }
-        return { valid: true };
+        return this.inspectOpenXmlArchive(file, 'ppt');
       }
 
       if (expectedType === 'txt') {
@@ -524,14 +752,14 @@
         for (const blocks of Object.values(scanned)) {
           if (!Array.isArray(blocks)) continue;
           for (const b of blocks) {
-            if (b && b.html !== undefined) b.html = window.UI.sanitizeRichHtml(b.html);
+            if (b && b.html !== undefined) b.html = window.UI.sanitizeRichHtml(b.html, 'editor');
           }
         }
 
         const docCanvas = data.docCanvasByPage || {};
         for (const docData of Object.values(docCanvas)) {
           if (docData && docData.html !== undefined) {
-            docData.html = window.UI.sanitizeRichHtml(docData.html);
+            docData.html = window.UI.sanitizeRichHtml(docData.html, 'editor');
           }
         }
 
@@ -540,7 +768,7 @@
           if (!Array.isArray(list)) continue;
           for (const obj of list) {
             if (!obj) continue;
-            if (obj.html !== undefined) obj.html = window.UI.sanitizeRichHtml(obj.html);
+            if (obj.html !== undefined) obj.html = window.UI.sanitizeRichHtml(obj.html, 'editor');
             if (obj.dataUrl && !obj.assetId) {
               obj.assetId = window.AssetStore.put(obj.dataUrl);
               delete obj.dataUrl;

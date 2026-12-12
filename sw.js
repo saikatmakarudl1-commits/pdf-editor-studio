@@ -1,9 +1,13 @@
-const CACHE_NAME = 'pdf-editor-studio-v3.1.0';
+const APP_VERSION = '3.2.0';
+const APP_BUILD = '20261212.1';
+const CACHE_NAME = 'pdf-editor-studio-v3.2.0';
+
 const APP_SHELL = [
   '/',
   '/index.html',
   '/manifest.json',
   '/css/styles.css',
+  '/js/pwa-boot.js',
   '/js/config.js',
   '/js/editor-core.js',
   '/js/editor-tools.js',
@@ -38,43 +42,86 @@ const CDN_HOSTS = [
   'fonts.gstatic.com'
 ];
 
-self.addEventListener('install', (event) => {
-  event.waitUntil(
-    caches.open(CACHE_NAME).then(async (cache) => {
-      await Promise.allSettled(
-        APP_SHELL.map((url) =>
-          fetch(url, { cache: 'reload' })
-            .then((res) => {
-              if (res && res.ok) return cache.put(url, res);
-            })
-            .catch(() => {})
-        )
-      );
-      // Pre-warm all client-side PDF/Office engines so offline mode works immediately after WebAPK install
-      await Promise.allSettled(
-        CDN_PRECACHE.map((url) =>
-          fetch(url, { mode: 'cors' })
-            .then((res) => {
-              if (res && (res.status === 200 || res.type === 'opaque')) {
-                return cache.put(url, res);
-              }
-            })
-            .catch(() => {})
-        )
-      );
-    })
+async function cleanResponseForCache(res) {
+  if (!res || !res.redirected) return res;
+  const body = await res.clone().arrayBuffer();
+  return new Response(body, {
+    status: res.status,
+    statusText: res.statusText,
+    headers: new Headers(res.headers)
+  });
+}
+
+async function precacheShellAndCdns() {
+  const cache = await caches.open(CACHE_NAME);
+  await Promise.allSettled(
+    APP_SHELL.map((url) =>
+      fetch(url, { cache: 'reload' })
+        .then(async (res) => {
+          if (res && res.ok) {
+            const clean = await cleanResponseForCache(res);
+            return cache.put(url, clean);
+          }
+        })
+        .catch(() => {})
+    )
   );
-  self.skipWaiting();
+  // Pre-warm all client-side PDF/Office engines so offline mode works immediately after WebAPK install
+  await Promise.allSettled(
+    CDN_PRECACHE.map((url) =>
+      fetch(url, { mode: 'cors' })
+        .then((res) => {
+          if (res && (res.status === 200 || res.type === 'opaque')) {
+            return cache.put(url, res);
+          }
+        })
+        .catch(() => {})
+    )
+  );
+}
+
+self.addEventListener('install', (event) => {
+  event.waitUntil(precacheShellAndCdns());
+  // Activate immediately on initial install so WebAPK eligibility starts right away;
+  // subsequent updates wait cleanly for { type: 'SKIP_WAITING' } from boot/update flow.
+  if (!self.registration || !self.registration.active) {
+    self.skipWaiting();
+  }
 });
 
 self.addEventListener('activate', (event) => {
   event.waitUntil(
     caches.keys().then((keys) =>
       Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k)))
-    )
+    ).then(() => self.clients.claim())
   );
-  self.clients.claim();
 });
+
+self.addEventListener('message', (event) => {
+  const data = event.data;
+  if (!data || typeof data !== 'object') return;
+  if (data.type === 'SKIP_WAITING') {
+    self.skipWaiting();
+  } else if (data.type === 'REFRESH_SHELL') {
+    event.waitUntil(precacheShellAndCdns());
+  }
+});
+
+async function fetchWithTimeout(req, timeoutMs = 2500) {
+  if (self.navigator && self.navigator.onLine === false) {
+    throw new Error('Offline');
+  }
+  if (typeof AbortController === 'undefined') {
+    return fetch(req);
+  }
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    return await fetch(req, { signal: ctrl.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 self.addEventListener('fetch', (event) => {
   const req = event.request;
@@ -82,16 +129,35 @@ self.addEventListener('fetch', (event) => {
 
   const url = new URL(req.url);
   const isSameOrigin = url.origin === self.location.origin;
-  const isCdnAsset = CDN_HOSTS.some((host) => url.hostname.includes(host));
+  const isCdnAsset = CDN_HOSTS.some((host) => url.hostname === host || url.hostname.endsWith('.' + host));
 
-  // Navigation requests (launching installed WebAPK offline/online)
+  // Never serve stale /version.json from cache so version checks always probe the live server
+  if (isSameOrigin && url.pathname === '/version.json') {
+    event.respondWith(
+      fetch(req, { cache: 'no-store' }).catch(
+        () =>
+          new Response(JSON.stringify({ offline: true, version: APP_VERSION, build: APP_BUILD }), {
+            status: 503,
+            statusText: 'Offline',
+            headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }
+          })
+      )
+    );
+    return;
+  }
+
+  // Navigation requests (launching installed WebAPK offline/online across /, /?source=pwa, /index.html, /?view=editor, /?view=tools)
   if (req.mode === 'navigate') {
     event.respondWith(
-      fetch(req)
-        .then((res) => {
+      fetchWithTimeout(req, 2500)
+        .then(async (res) => {
           if (res && res.status === 200) {
-            const clone = res.clone();
-            caches.open(CACHE_NAME).then((c) => c.put('/index.html', clone));
+            const clean = await cleanResponseForCache(res.clone());
+            const cache = await caches.open(CACHE_NAME);
+            await Promise.allSettled([
+              cache.put('/', clean.clone()),
+              cache.put('/index.html', clean)
+            ]);
           }
           return res;
         })
@@ -99,22 +165,22 @@ self.addEventListener('fetch', (event) => {
           const cache = await caches.open(CACHE_NAME);
           return (
             (await cache.match(req, { ignoreSearch: true })) ||
-            (await cache.match('/index.html', { ignoreSearch: true })) ||
-            (await cache.match('/', { ignoreSearch: true }))
+            (await cache.match('/', { ignoreSearch: true })) ||
+            (await cache.match('/index.html', { ignoreSearch: true }))
           );
         })
     );
     return;
   }
 
-  // Same-origin assets: network-first, fallback to cache offline
+  // Same-origin assets: network-first with timeout, fallback to cache offline
   if (isSameOrigin) {
     event.respondWith(
-      fetch(req)
-        .then((res) => {
+      fetchWithTimeout(req, 2500)
+        .then(async (res) => {
           if (res && res.status === 200) {
-            const clone = res.clone();
-            caches.open(CACHE_NAME).then((c) => c.put(req, clone));
+            const clean = await cleanResponseForCache(res.clone());
+            caches.open(CACHE_NAME).then((c) => c.put(req, clean));
           }
           return res;
         })
@@ -123,8 +189,8 @@ self.addEventListener('fetch', (event) => {
           if (cached) return cached;
           if (url.pathname === '/' || url.pathname === '/index.html') {
             return (
-              (await caches.match('/index.html', { ignoreSearch: true })) ||
-              caches.match('/', { ignoreSearch: true })
+              (await caches.match('/', { ignoreSearch: true })) ||
+              caches.match('/index.html', { ignoreSearch: true })
             );
           }
           return Response.error();

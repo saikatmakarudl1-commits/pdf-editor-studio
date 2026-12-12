@@ -359,12 +359,17 @@
             strokeWidth: 2
           });
         } else if (st.tool === 'shapes') {
+          const shapeType = document.getElementById('propShapeType')?.value || 'rect';
           this.addObjectToCurrentPage({
             type: 'shape',
-            shapeType: document.getElementById('propShapeType')?.value || 'rect',
+            shapeType,
             x, y,
             width: Math.max(12, w),
             height: Math.max(12, h),
+            x1Rel: st.startX <= st.currX ? 0 : 1,
+            y1Rel: st.startY <= st.currY ? 0 : 1,
+            x2Rel: st.startX <= st.currX ? 1 : 0,
+            y2Rel: st.startY <= st.currY ? 1 : 0,
             strokeColor: document.getElementById('propStrokeColor')?.value || '#DC2626',
             fillColor: document.getElementById('propFillColor')?.value || '#ffffff',
             fillTransparent: document.getElementById('propFillTransparent')?.checked !== false,
@@ -632,7 +637,29 @@
           const iss = issues[parseInt(btn.dataset.fixIdx, 10)];
           if (!iss) return;
           iss.block.text = iss.block.text.replace(iss.word, iss.suggestion);
-          iss.block.html = window.UI.escapeHtml(iss.block.text);
+          if (iss.block.html !== undefined) {
+            const tmp = document.createElement('div');
+            tmp.innerHTML = window.UI.sanitizeRichHtml(iss.block.html, 'editor');
+            let replaced = false;
+            const walkReplace = (node) => {
+              if (replaced) return;
+              if (node.nodeType === 3) {
+                if (node.nodeValue && node.nodeValue.includes(iss.word)) {
+                  node.nodeValue = node.nodeValue.replace(iss.word, iss.suggestion);
+                  replaced = true;
+                }
+                return;
+              }
+              if (node.nodeType === 1) {
+                for (const ch of Array.from(node.childNodes)) walkReplace(ch);
+              }
+            };
+            walkReplace(tmp);
+            iss.block.html = replaced ? window.UI.sanitizeRichHtml(tmp.innerHTML, 'editor') : window.UI.escapeHtml(iss.block.text);
+            iss.block.text = tmp.textContent || iss.block.text;
+          } else {
+            iss.block.html = window.UI.escapeHtml(iss.block.text);
+          }
           iss.block.edited = true;
           window.HistoryManager.push();
           window.EditorCore?.renderTextScanLayer(pageNum);
@@ -804,10 +831,13 @@
         for (let start = 0; start < strings.length; start += chunkSize) {
           const slice = strings.slice(start, start + chunkSize);
           const res = await fetch(
-            `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(geminiModel)}:generateContent?key=${encodeURIComponent(geminiKey)}`,
+            `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(geminiModel)}:generateContent`,
             {
               method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
+              headers: {
+                'Content-Type': 'application/json',
+                'x-goog-api-key': geminiKey
+              },
               body: JSON.stringify({
                 contents: [{
                   parts: [{
@@ -1094,9 +1124,11 @@
         while (stack.length > maxLen) stack.shift();
 
         const updatedBytes = await doc.save();
+        const nextTargetPage = window.AppState.currentPage;
         await window.EditorCore.loadPdfBytes(updatedBytes, window.AppState.fileName, window.AppState.docId, true, {
           preserveStructuralStack: true,
-          preserveAssets: true
+          preserveAssets: true,
+          targetPage: nextTargetPage
         });
         window.AppState.dirty = true;
         window.HistoryManager.syncButtons();
@@ -1198,7 +1230,9 @@
     loadSavedSignatures() {
       try {
         const parsed = JSON.parse(localStorage.getItem('pdfstudio_signatures') || '[]');
-        return Array.isArray(parsed) ? parsed.filter((x) => typeof x === 'string') : [];
+        return Array.isArray(parsed)
+          ? parsed.filter((x) => window.UI.isValidSignatureDataUrl(x))
+          : [];
       } catch (err) {
         console.warn('Signature storage read error:', err);
         return [];
@@ -1206,7 +1240,9 @@
     },
 
     saveSavedSignatures(list) {
-      const trimmed = Array.isArray(list) ? list.slice(0, 6) : [];
+      const trimmed = Array.isArray(list)
+        ? list.filter((x) => window.UI.isValidSignatureDataUrl(x)).slice(0, 6)
+        : [];
       while (trimmed.length >= 0) {
         try {
           localStorage.setItem('pdfstudio_signatures', JSON.stringify(trimmed));
@@ -1244,13 +1280,13 @@
     },
 
     openSignSidePanel() {
-      const savedSigs = this.loadSavedSignatures();
+      const savedSigs = this.loadSavedSignatures().filter((url) => window.UI.isValidSignatureDataUrl(url));
       const savedHtml = savedSigs.length
         ? savedSigs
             .map(
               (url, idx) => `
           <div class="context-card" style="text-align:center;">
-            <img src="${url}" style="max-width:100%;max-height:56px;background:#fff;padding:4px;border-radius:6px;" />
+            <img src="${window.UI.escapeHtml(url)}" alt="Saved signature ${idx + 1}" style="max-width:100%;max-height:56px;background:#fff;padding:4px;border-radius:6px;" />
             <div style="display:flex;gap:6px;margin-top:8px;">
               <button class="btn-primary btn-sm" style="flex:1;" data-use-sig="${idx}">Place</button>
               <button class="btn-outline btn-sm" data-del-sig="${idx}">×</button>
@@ -1365,8 +1401,18 @@
         if (!v.valid) return window.UI.toast(v.error, 'error');
         const rawUrl = await this.readFileAsDataUrl(file);
         const url = await this.downscaleSignatureImage(rawUrl, 600);
+        if (!window.UI.isValidSignatureDataUrl(url)) {
+          return window.UI.toast('Unsupported signature image format.', 'error');
+        }
         this.signState.uploadedDataUrl = url;
-        document.getElementById('signUploadPreview').innerHTML = `<img src="${url}" alt="Uploaded signature"/>`;
+        const prev = document.getElementById('signUploadPreview');
+        if (prev) {
+          prev.innerHTML = '';
+          const img = document.createElement('img');
+          img.src = url;
+          img.alt = 'Uploaded signature';
+          prev.appendChild(img);
+        }
       });
 
       document.getElementById('btnApplySignature')?.addEventListener('click', async () => {
@@ -1477,7 +1523,7 @@
         try {
           const bytes = await window.PdfExporter.exportEditedPdfBytes();
           const zip = new window.JSZip();
-          zip.file(window.AppState.fileName, bytes);
+          zip.file(window.UI.sanitizeArchiveName(window.AppState.fileName, 'document.pdf'), bytes);
           const blob = await zip.generateAsync({ type: 'blob', compression: 'DEFLATE' });
           window.UI.downloadBlob(blob, `${window.UI.stripExtension(window.AppState.fileName)}.zip`);
           window.UI.toast('Downloaded ZIP archive', 'success');
